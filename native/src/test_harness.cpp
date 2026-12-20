@@ -283,6 +283,7 @@ void test_recording_pipeline_sync() {
     wchar_t envBuf[1024]{};
     DWORD envLen = GetEnvironmentVariableW(L"HERORECORDER_TEST_CAPTURE_APPS", envBuf, static_cast<DWORD>(std::size(envBuf)));
     if (envLen > 0 && envLen < std::size(envBuf)) {
+        settings.captureScope = L"apps";
         settings.captureApps.clear();
         std::wstring raw(envBuf, envLen);
         size_t pos = 0;
@@ -1446,6 +1447,25 @@ void test_ini_settings_and_json_migration() {
         assert(dst.lastSysDevice == src.lastSysDevice);
         assert(dst.libraryVolume == src.libraryVolume);
         assert(dst.captureApps == src.captureApps);
+        assert(dst.captureScope == src.captureScope);
+
+        // capture_scope="apps" with empty captureApps must survive round-trip; invalid falls back to "system"
+        fs::path scopeIni = testDir / L"scope_only.ini";
+        AppSettings scopeSrc;
+        assert(scopeSrc.captureScope == L"system");
+        scopeSrc.captureScope = L"apps";
+        scopeSrc.captureApps.clear();
+        assert(scopeSrc.save(scopeIni.wstring()));
+        AppSettings scopeDst;
+        assert(scopeDst.load(scopeIni.wstring()));
+        assert(scopeDst.captureScope == L"apps");
+        assert(scopeDst.captureApps.empty());
+
+        WritePrivateProfileStringW(L"Settings", L"capture_scope", L"invalid_val", scopeIni.wstring().c_str());
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, scopeIni.wstring().c_str());
+        AppSettings scopeFallback;
+        assert(scopeFallback.load(scopeIni.wstring()));
+        assert(scopeFallback.captureScope == L"system");
     }
 
     // 4. File missing keys falls back to each default

@@ -578,6 +578,10 @@ bool AppSettings::load(const std::wstring& filePath) {
     lastMicDevice       = read_ini_string(kIniSection, L"last_mic", lastMicDevice, actualPath);
     lastSysDevice       = read_ini_string(kIniSection, L"last_sys", lastSysDevice, actualPath);
     {
+        std::wstring rawScope = read_ini_string(kIniSection, L"capture_scope", captureScope, actualPath);
+        captureScope = (rawScope == L"apps") ? L"apps" : L"system";
+    }
+    {
         static const std::wstring kDefaultUpdateUrl =
             L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json";
         std::wstring loadedUrl = read_ini_string(kIniSection, L"update_manifest_url", updateManifestUrl, actualPath);
@@ -701,7 +705,8 @@ bool AppSettings::save(const std::wstring& filePath) const {
         ok = ok && write_ini_string(kIniSection, L"update_skipped_version", updateSkippedVersion, tmpPath);
     }
 
-    // Per-app capture list: appcount + app1..app6 in list order
+    // Per-app capture scope and list: capture_scope + appcount + app1..app6 in list order
+    ok = ok && write_ini_string(kIniSection, L"capture_scope", (captureScope == L"apps") ? L"apps" : L"system", tmpPath);
     const size_t appCount = std::min(captureApps.size(), kMaxPerAppClients);
     ok = ok && write_ini_int(kIniSection, L"appcount", static_cast<int>(appCount), tmpPath);
     for (size_t i = 0; i < appCount; ++i) {

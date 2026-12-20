@@ -23,14 +23,6 @@ namespace herorecorder {
 
 namespace {
 
-struct CaptureAppRow {
-    uint32_t processId{0};
-    std::wstring exePath;
-    std::wstring exeName;
-    std::wstring label;
-    bool checked{false};
-};
-
 struct DialogContext {
     AppSettings* settings{nullptr};
     HWND hDlg{nullptr};
@@ -193,7 +185,7 @@ bool row_matches_selection_list(const CaptureAppRow& row, const std::vector<std:
     return false;
 }
 
-std::vector<CaptureAppRow> enumerate_audio_session_apps() {
+std::vector<CaptureAppRow> enumerate_audio_session_apps_impl() {
     using Microsoft::WRL::ComPtr;
     std::vector<CaptureAppRow> rows;
 
@@ -281,7 +273,11 @@ std::vector<CaptureAppRow> enumerate_audio_session_apps() {
 
             auto titleIt = pidTitles.find(pid);
             if (titleIt != pidTitles.end() && !titleIt->second.empty()) {
-                row.label = titleIt->second;
+                if (!row.exeName.empty()) {
+                    row.label = titleIt->second + L" (" + row.exeName + L")";
+                } else {
+                    row.label = titleIt->second;
+                }
             } else if (!row.exeName.empty()) {
                 row.label = row.exeName;
             } else {
@@ -341,7 +337,7 @@ void populate_capture_apps_list(DialogContext* ctx, const std::vector<std::wstri
     for (size_t i = 0; i < ctx->captureAppRows.size(); ++i) {
         auto& row = ctx->captureAppRows[i];
         if (ctx->perAppSupported && checkedSoFar < kMaxPerAppClients &&
-            row_matches_selection_list(row, selectedEntries)) {
+            capture_app_row_matches(row, selectedEntries)) {
             row.checked = true;
             ++checkedSoFar;
         } else {
@@ -1055,6 +1051,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 } // namespace
+
+bool capture_app_row_matches(const CaptureAppRow& row, const std::vector<std::wstring>& selected) {
+    return row_matches_selection_list(row, selected);
+}
+
+std::vector<CaptureAppRow> enumerate_audio_session_apps() {
+    return enumerate_audio_session_apps_impl();
+}
 
 bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab) {
     DialogContext ctx;

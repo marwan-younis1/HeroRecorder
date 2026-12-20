@@ -960,7 +960,7 @@ bool AudioPipeline::start_recording(const AppSettings& settings) {
         }
 
         bool usePerAppSelected = false;
-        if (dev && !settings.captureApps.empty() && is_process_loopback_runtime_supported()) {
+        if (dev && settings.captureScope == L"apps" && !settings.captureApps.empty() && is_process_loopback_runtime_supported()) {
             auto runningApps = enumerate_running_capture_candidates(dev.Get());
             CaptureSelectionResult sel = resolve_capture_selection(settings.captureApps, runningApps);
             if (sel.scope == CaptureScope::PerApp && !sel.processIds.empty()) {

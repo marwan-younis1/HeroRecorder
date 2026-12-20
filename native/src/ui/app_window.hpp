@@ -15,6 +15,7 @@
 #include "../engine/media_player.hpp"
 #include "../engine/sound_manager.hpp"
 #include "../engine/update_checker.hpp"
+#include "settings_dialog.hpp"
 
 namespace herorecorder {
 
@@ -51,6 +52,9 @@ private:
     void sync_ui_from_settings();
     void sync_settings_from_ui();
     void update_denoise_availability_ui();
+    void refresh_capture_apps_list();
+    void update_capture_apps_layout();
+    void on_capture_scope_changed();
 
     void on_record_clicked();
     void on_pause_clicked();
@@ -99,6 +103,14 @@ private:
     HWND hLblSysVol_{nullptr};
 
     HWND hBtnRefreshDev_{nullptr};
+    HWND hLblCapture_{nullptr};
+    HWND hComboCapture_{nullptr};
+    HWND hListCaptureApps_{nullptr};
+    HWND hLblDenoiseStatic_{nullptr};
+    HWND hLblDenoiseStrengthStatic_{nullptr};
+    std::vector<CaptureAppRow> captureAppRows_;
+    bool populatingCaptureApps_{false};
+    bool isCaptureAppsExpanded_{false};
 
     HWND hChkDenoise_{nullptr};
     HWND hSliderDenoise_{nullptr};

@@ -45,6 +45,7 @@ struct AppSettings {
     int systemVolume{100}; // 0 to 200%
     std::wstring lastMicDevice{L""};
     std::wstring lastSysDevice{L""};
+    std::wstring captureScope{L"system"}; // "system" or "apps" (INI key: capture_scope)
     std::vector<std::wstring> captureApps{};
     // Milliseconds added to the microphone while per-app capture is active, so the
     // mic-to-system offset matches full-system loopback (range 0 to 500 ms; 0 disables it).
