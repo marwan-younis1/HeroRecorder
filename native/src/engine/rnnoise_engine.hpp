@@ -1,66 +1,38 @@
 #pragma once
 
-#include <windows.h>
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
-#include <iostream>
-#include <algorithm>
-#include <memory>
-#include <filesystem>
 #include "dsp_filter.hpp"
 #include "resampler.hpp"
-
-namespace fs = std::filesystem;
+#include "rnnoise.h"
 
 namespace herorecorder {
 
-// VST 2.4 structures for loading win-rnnoise (noise-suppression-for-voice)
-#pragma pack(push, 8)
-struct AEffect;
-
-typedef intptr_t (*audioMasterCallback)(AEffect* effect, int32_t opcode, int32_t index, intptr_t value, void* ptr, float opt);
-typedef intptr_t (*AEffectDispatcherProc)(AEffect* effect, int32_t opcode, int32_t index, intptr_t value, void* ptr, float opt);
-typedef void (*AEffectProcessProc)(AEffect* effect, float** inputs, float** outputs, int32_t sampleframes);
-typedef void (*AEffectSetParameterProc)(AEffect* effect, int32_t index, float parameter);
-typedef float (*AEffectGetParameterProc)(AEffect* effect, int32_t index);
-
-struct AEffect {
-    int32_t magic; // 'VstP' = 0x56737450
-    AEffectDispatcherProc dispatcher;
-    AEffectProcessProc process;
-    AEffectSetParameterProc setParameter;
-    AEffectGetParameterProc getParameter;
-    int32_t numPrograms;
-    int32_t numParams;
-    int32_t numInputs;
-    int32_t numOutputs;
-    int32_t flags;
-    intptr_t resvd1;
-    intptr_t resvd2;
-    int32_t initialDelay;
-    int32_t realQualities;
-    int32_t offQualities;
-    float ioRatio;
-    void* object;
-    void* user;
-    int32_t uniqueID;
-    int32_t version;
-    AEffectProcessProc processReplacing;
-    AEffectProcessProc processDoubleReplacing;
-    char future[56];
-};
-#pragma pack(pop)
-
-typedef AEffect* (*VstPluginMainProc)(audioMasterCallback audioMaster);
-
 class RnnoiseEngine {
 public:
+    static constexpr size_t kFrameSize = 480;         // 10 ms at 48 kHz
+    static constexpr size_t kFifoCapacity = 32768;    // 16384 stereo frames (>340 ms at 48 kHz)
+
     RnnoiseEngine() = default;
     ~RnnoiseEngine() {
         shutdown();
     }
 
-    bool initialize(uint32_t sampleRate = 48000, const std::wstring& customDllPath = L"") {
+    RnnoiseEngine(const RnnoiseEngine&) = delete;
+    RnnoiseEngine& operator=(const RnnoiseEngine&) = delete;
+
+    // Pure dry/wet linear blend helper (0 = 100% dry, 100 = 100% wet).
+    static float blend_dry_wet(float dry, float wet, int strengthPercent) noexcept {
+        const float wetGain = static_cast<float>(std::clamp(strengthPercent, 0, 100)) * 0.01f;
+        return dry * (1.0f - wetGain) + wet * wetGain;
+    }
+
+    bool initialize(uint32_t sampleRate = 48000, const std::wstring& /*unused*/ = L"") {
         shutdown();
 
         sampleRate_ = (sampleRate >= 16000 && sampleRate <= 48000) ? sampleRate : 48000;
@@ -69,71 +41,49 @@ public:
         highPass_.reset(80.0f, static_cast<float>(sampleRate_));
         fallbackGate_.set_sample_rate(static_cast<float>(sampleRate_));
         fallbackGate_.set_strength(strength_);
+
         fifoIn48k_.clear();
         fifoOut_.clear();
 
-        std::wstring dllPath = resolve_plugin_path(customDllPath);
-        if (dllPath.empty()) {
+        // Pre-reserve resampler scratch buffers so process() never allocates.
+        buffer48k_.reserve(kFifoCapacity);
+        bufferDst_.reserve(kFifoCapacity);
+
+        if (forceInitFailureForTest_) {
             useFallback_ = true;
             return false;
         }
 
-        hDll_ = LoadLibraryW(dllPath.c_str());
-        if (!hDll_) {
+        stL_ = rnnoise_create(nullptr);
+        stR_ = rnnoise_create(nullptr);
+        if (!stL_ || !stR_) {
+            if (stL_) { rnnoise_destroy(stL_); stL_ = nullptr; }
+            if (stR_) { rnnoise_destroy(stR_); stR_ = nullptr; }
             useFallback_ = true;
             return false;
         }
 
-        auto mainProc = reinterpret_cast<VstPluginMainProc>(GetProcAddress(hDll_, "VSTPluginMain"));
-        if (!mainProc) {
-            mainProc = reinterpret_cast<VstPluginMainProc>(GetProcAddress(hDll_, "main"));
-        }
-
-        if (!mainProc) {
-            FreeLibrary(hDll_);
-            hDll_ = nullptr;
-            useFallback_ = true;
-            return false;
-        }
-
-        effect_ = mainProc(&RnnoiseEngine::host_callback);
-        if (!effect_ || effect_->magic != 0x56737450 /* 'VstP' */) {
-            if (hDll_) FreeLibrary(hDll_);
-            hDll_ = nullptr;
-            effect_ = nullptr;
-            useFallback_ = true;
-            return false;
-        }
-
-        // Initialize VST plugin (effOpen = 0, effSetSampleRate = 10, effSetBlockSize = 11, effMainsChanged = 12)
-        dispatch(0, 0, 0, nullptr, 0.0f);             // effOpen
-        dispatch(10, 0, 0, nullptr, 48000.0f);        // effSetSampleRate (48kHz internal)
-        dispatch(11, 0, 480, nullptr, 0.0f);          // effSetBlockSize (480 frames = 10ms)
-        dispatch(12, 0, 1, nullptr, 0.0f);            // effMainsChanged (Resume)
-
-        inL_.resize(480, 0.0f);
-        inR_.resize(480, 0.0f);
-        outL_.resize(480, 0.0f);
-        outR_.resize(480, 0.0f);
-        block48k_.assign(480 * 2, 0.0f);
+        inL_.fill(0.0f);
+        inR_.fill(0.0f);
+        outL_.fill(0.0f);
+        outR_.fill(0.0f);
+        block48k_.fill(0.0f);
         useFallback_ = false;
         set_strength(strength_);
 
-        // Pre-warm filter state with 1 silent block to eliminate initial transient
-        if (effect_->processReplacing) {
-            float* dummyInputs[2] = { inL_.data(), inR_.data() };
-            float* dummyOutputs[2] = { outL_.data(), outR_.data() };
-            effect_->processReplacing(effect_, dummyInputs, dummyOutputs, 480);
-        }
+        // Pre-warm both channel states with 1 silent block to eliminate initial transient.
+        rnnoise_process_frame(stL_, outL_.data(), inL_.data());
+        rnnoise_process_frame(stR_, outR_.data(), inR_.data());
 
-        // Prime output FIFO when sample rate != 48 kHz so the first chunk is not zero-padded
+        // Prime output FIFO when sample rate != 48 kHz so the first chunk is not zero-padded.
         if (sampleRate_ != 48000) {
-            std::fill(block48k_.begin(), block48k_.end(), 0.0f);
-            resamplerFrom48k_.process(block48k_.data(), 480, bufferDst_);
-            fifoOut_.insert(fifoOut_.end(), bufferDst_.begin(), bufferDst_.end());
-            size_t minPrimeSamples = static_cast<size_t>(sampleRate_ / 100) * 2;
-            if (fifoOut_.size() < minPrimeSamples) {
-                fifoOut_.resize(minPrimeSamples, 0.0f);
+            block48k_.fill(0.0f);
+            resamplerFrom48k_.process(block48k_.data(), static_cast<uint32_t>(kFrameSize), bufferDst_);
+            fifoOut_.push(bufferDst_.data(), bufferDst_.size());
+            const size_t minPrimeSamples = static_cast<size_t>(sampleRate_ / 100) * 2;
+            while (fifoOut_.size() < minPrimeSamples) {
+                const float zero = 0.0f;
+                fifoOut_.push(&zero, 1);
             }
         }
 
@@ -141,34 +91,33 @@ public:
     }
 
     void shutdown() {
-        if (effect_) {
-            dispatch(12, 0, 0, nullptr, 0.0f); // effMainsChanged (Suspend)
-            dispatch(1, 0, 0, nullptr, 0.0f);  // effClose
-            effect_ = nullptr;
+        if (stL_) {
+            rnnoise_destroy(stL_);
+            stL_ = nullptr;
         }
-        if (hDll_) {
-            FreeLibrary(hDll_);
-            hDll_ = nullptr;
+        if (stR_) {
+            rnnoise_destroy(stR_);
+            stR_ = nullptr;
         }
         useFallback_ = true;
         fifoIn48k_.clear();
         fifoOut_.clear();
     }
 
-    void set_strength(int strengthPercent) {
+    void set_strength(int strengthPercent) noexcept {
         strength_ = std::clamp(strengthPercent, 0, 100);
-        if (effect_ && effect_->setParameter) {
-            float norm = strength_ / 100.0f;
-            effect_->setParameter(effect_, 0, norm);
-        }
         fallbackGate_.set_strength(strength_);
     }
 
-    // Processes interleaved stereo frames at sampleRate_
+    int strength() const noexcept {
+        return strength_;
+    }
+
+    // Processes interleaved stereo frames at sampleRate_. No allocations and no locks.
     void process(float* interleavedStereo, uint32_t frameCount) {
         if (frameCount == 0 || !interleavedStereo) return;
 
-        // Section 14: True bit-identical bypass when strength is 0%
+        // True bit-identical bypass when strength is 0%
         if (strength_ == 0) {
             return;
         }
@@ -178,145 +127,181 @@ public:
             highPass_.process_stereo_frame(interleavedStereo[i * 2], interleavedStereo[i * 2 + 1]);
         }
 
-        if (!useFallback_ && effect_ && effect_->processReplacing) {
+        if (!useFallback_ && stL_ && stR_) {
+            constexpr float kScaleToPcm16 = 32768.0f;
+            constexpr float kScaleFromPcm16 = 1.0f / 32768.0f;
+
             if (sampleRate_ == 48000) {
-                // Section 8: Accumulate in persistent FIFO to process only exact 480-sample blocks
-                fifoIn48k_.insert(fifoIn48k_.end(), interleavedStereo, interleavedStereo + static_cast<size_t>(frameCount) * 2);
+                const size_t inSamples = static_cast<size_t>(frameCount) * 2;
+                fifoIn48k_.push(interleavedStereo, inSamples);
 
-                while (fifoIn48k_.size() >= 480 * 2) {
-                    for (size_t i = 0; i < 480; ++i) {
-                        inL_[i] = fifoIn48k_[i * 2];
-                        inR_[i] = fifoIn48k_[i * 2 + 1];
-                    }
-                    float* inputs[2] = { inL_.data(), inR_.data() };
-                    float* outputs[2] = { outL_.data(), outR_.data() };
-                    effect_->processReplacing(effect_, inputs, outputs, 480);
+                while (fifoIn48k_.size() >= kFrameSize * 2) {
+                    fifoIn48k_.pop(block48k_.data(), kFrameSize * 2);
 
-                    for (size_t i = 0; i < 480; ++i) {
-                        fifoOut_.push_back(outL_[i]);
-                        fifoOut_.push_back(outR_[i]);
+                    for (size_t i = 0; i < kFrameSize; ++i) {
+                        inL_[i] = block48k_[i * 2] * kScaleToPcm16;
+                        inR_[i] = block48k_[i * 2 + 1] * kScaleToPcm16;
                     }
-                    fifoIn48k_.erase(fifoIn48k_.begin(), fifoIn48k_.begin() + 480 * 2);
+
+                    rnnoise_process_frame(stL_, outL_.data(), inL_.data());
+                    rnnoise_process_frame(stR_, outR_.data(), inR_.data());
+
+                    for (size_t i = 0; i < kFrameSize; ++i) {
+                        const float dryL = block48k_[i * 2];
+                        const float dryR = block48k_[i * 2 + 1];
+                        const float wetL = outL_[i] * kScaleFromPcm16;
+                        const float wetR = outR_[i] * kScaleFromPcm16;
+                        block48k_[i * 2] = blend_dry_wet(dryL, wetL, strength_);
+                        block48k_[i * 2 + 1] = blend_dry_wet(dryR, wetR, strength_);
+                    }
+
+                    fifoOut_.push(block48k_.data(), kFrameSize * 2);
                 }
 
-                size_t needed = static_cast<size_t>(frameCount) * 2;
-                size_t toCopy = std::min(needed, fifoOut_.size());
+                const size_t toCopy = std::min(inSamples, fifoOut_.size());
                 if (toCopy > 0) {
-                    std::memcpy(interleavedStereo, fifoOut_.data(), toCopy * sizeof(float));
-                    fifoOut_.erase(fifoOut_.begin(), fifoOut_.begin() + toCopy);
+                    fifoOut_.pop(interleavedStereo, toCopy);
                 }
-                if (toCopy < needed) {
-                    std::fill(interleavedStereo + toCopy, interleavedStereo + needed, 0.0f);
+                if (toCopy < inSamples) {
+                    std::fill(interleavedStereo + toCopy, interleavedStereo + inSamples, 0.0f);
                 }
             } else {
-                // Resample to 48kHz -> Process in 480-sample blocks -> Resample back
+                // Resample to 48 kHz -> Process in 480-sample blocks -> Resample back
                 resamplerTo48k_.process(interleavedStereo, frameCount, buffer48k_);
-                fifoIn48k_.insert(fifoIn48k_.end(), buffer48k_.begin(), buffer48k_.end());
+                fifoIn48k_.push(buffer48k_.data(), buffer48k_.size());
 
-                while (fifoIn48k_.size() >= 480 * 2) {
-                    for (size_t i = 0; i < 480; ++i) {
-                        inL_[i] = fifoIn48k_[i * 2];
-                        inR_[i] = fifoIn48k_[i * 2 + 1];
+                while (fifoIn48k_.size() >= kFrameSize * 2) {
+                    fifoIn48k_.pop(block48k_.data(), kFrameSize * 2);
+
+                    for (size_t i = 0; i < kFrameSize; ++i) {
+                        inL_[i] = block48k_[i * 2] * kScaleToPcm16;
+                        inR_[i] = block48k_[i * 2 + 1] * kScaleToPcm16;
                     }
-                    float* inputs[2] = { inL_.data(), inR_.data() };
-                    float* outputs[2] = { outL_.data(), outR_.data() };
-                    effect_->processReplacing(effect_, inputs, outputs, 480);
 
-                    for (size_t i = 0; i < 480; ++i) {
-                        block48k_[i * 2] = outL_[i];
-                        block48k_[i * 2 + 1] = outR_[i];
+                    rnnoise_process_frame(stL_, outL_.data(), inL_.data());
+                    rnnoise_process_frame(stR_, outR_.data(), inR_.data());
+
+                    for (size_t i = 0; i < kFrameSize; ++i) {
+                        const float dryL = block48k_[i * 2];
+                        const float dryR = block48k_[i * 2 + 1];
+                        const float wetL = outL_[i] * kScaleFromPcm16;
+                        const float wetR = outR_[i] * kScaleFromPcm16;
+                        block48k_[i * 2] = blend_dry_wet(dryL, wetL, strength_);
+                        block48k_[i * 2 + 1] = blend_dry_wet(dryR, wetR, strength_);
                     }
-                    resamplerFrom48k_.process(block48k_.data(), 480, bufferDst_);
-                    fifoOut_.insert(fifoOut_.end(), bufferDst_.begin(), bufferDst_.end());
 
-                    fifoIn48k_.erase(fifoIn48k_.begin(), fifoIn48k_.begin() + 480 * 2);
+                    resamplerFrom48k_.process(block48k_.data(), static_cast<uint32_t>(kFrameSize), bufferDst_);
+                    fifoOut_.push(bufferDst_.data(), bufferDst_.size());
                 }
 
-                size_t needed = static_cast<size_t>(frameCount) * 2;
-                size_t toCopy = std::min(needed, fifoOut_.size());
+                const size_t needed = static_cast<size_t>(frameCount) * 2;
+                const size_t toCopy = std::min(needed, fifoOut_.size());
                 if (toCopy > 0) {
-                    std::memcpy(interleavedStereo, fifoOut_.data(), toCopy * sizeof(float));
-                    fifoOut_.erase(fifoOut_.begin(), fifoOut_.begin() + toCopy);
+                    fifoOut_.pop(interleavedStereo, toCopy);
                 }
                 if (toCopy < needed) {
                     std::fill(interleavedStereo + toCopy, interleavedStereo + needed, 0.0f);
                 }
             }
         } else {
-            // High-quality fallback adaptive gate
+            // Built-in adaptive noise gate fallback
             for (uint32_t i = 0; i < frameCount; ++i) {
                 fallbackGate_.process_stereo_frame(interleavedStereo[i * 2], interleavedStereo[i * 2 + 1]);
             }
         }
     }
 
+    bool is_available() const noexcept {
+        return !useFallback_ && stL_ != nullptr && stR_ != nullptr;
+    }
+
     bool is_rnnoise_loaded() const noexcept {
-        return !useFallback_ && effect_ != nullptr;
+        return is_available();
     }
 
     uint32_t sample_rate() const noexcept {
         return sampleRate_;
     }
 
-    static bool is_dll_available(const std::wstring& custom = L"") {
-        return !resolve_plugin_path(custom).empty();
+    // Statically linked RNNoise is always compiled in.
+    static bool is_dll_available(const std::wstring& /*unused*/ = L"") noexcept {
+        return true;
+    }
+
+    // Test hook: simulate rnnoise_create failure so fallback path can be unit-tested.
+    void set_force_init_failure_for_test(bool fail) noexcept {
+        forceInitFailureForTest_ = fail;
     }
 
 private:
-    static intptr_t host_callback(AEffect* effect, int32_t opcode, int32_t index, intptr_t value, void* ptr, float opt) {
-        (void)effect; (void)opcode; (void)index; (void)value; (void)ptr; (void)opt;
-        if (opcode == 1) return 2400; // VST 2.4
-        return 0;
-    }
+    // Fixed-capacity circular float FIFO: zero heap allocations during process().
+    struct FixedFloatFifo {
+        std::array<float, kFifoCapacity> data{};
+        size_t head{0};
+        size_t tail{0};
+        size_t count{0};
 
-    intptr_t dispatch(int32_t opcode, int32_t index, intptr_t value, void* ptr, float opt) {
-        if (effect_ && effect_->dispatcher) {
-            return effect_->dispatcher(effect_, opcode, index, value, ptr, opt);
-        }
-        return 0;
-    }
-
-    static std::wstring resolve_plugin_path(const std::wstring& custom) {
-        if (!custom.empty() && fs::exists(custom)) return custom;
-
-        wchar_t exePath[MAX_PATH];
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring appDir = exePath;
-        size_t lastSlash = appDir.find_last_of(L"\\/");
-        if (lastSlash != std::wstring::npos) {
-            appDir = appDir.substr(0, lastSlash);
+        void clear() noexcept {
+            head = 0;
+            tail = 0;
+            count = 0;
         }
 
-        std::vector<std::wstring> candidates = {
-            appDir + L"\\rnnoise_stereo.dll",
-            appDir + L"\\plugins\\rnnoise_stereo.dll",
-            appDir + L"\\vst\\rnnoise_stereo.dll",
-            appDir + L"\\win-rnnoise\\vst\\rnnoise_stereo.dll",
-            appDir + L"\\win-rnnoise\\win-rnnoise\\vst\\rnnoise_stereo.dll"
-        };
+        size_t size() const noexcept { return count; }
 
-        for (const auto& cand : candidates) {
-            if (fs::exists(cand)) return cand;
+        void push(const float* src, size_t n) noexcept {
+            if (!src || n == 0) return;
+            if (n >= kFifoCapacity) {
+                // Keep most recent kFifoCapacity samples if caller exceeds capacity.
+                src += (n - kFifoCapacity);
+                n = kFifoCapacity;
+                clear();
+            } else if (count + n > kFifoCapacity) {
+                const size_t drop = (count + n) - kFifoCapacity;
+                head = (head + drop) % kFifoCapacity;
+                count -= drop;
+            }
+            const size_t first = std::min(n, kFifoCapacity - tail);
+            std::memcpy(data.data() + tail, src, first * sizeof(float));
+            const size_t rem = n - first;
+            if (rem > 0) {
+                std::memcpy(data.data(), src + first, rem * sizeof(float));
+            }
+            tail = (tail + n) % kFifoCapacity;
+            count += n;
         }
-        return L"";
-    }
 
-    HMODULE hDll_{nullptr};
-    AEffect* effect_{nullptr};
+        void pop(float* dst, size_t n) noexcept {
+            const size_t toRead = std::min(n, count);
+            if (!dst || toRead == 0) return;
+            const size_t first = std::min(toRead, kFifoCapacity - head);
+            std::memcpy(dst, data.data() + head, first * sizeof(float));
+            const size_t rem = toRead - first;
+            if (rem > 0) {
+                std::memcpy(dst + first, data.data(), rem * sizeof(float));
+            }
+            head = (head + toRead) % kFifoCapacity;
+            count -= toRead;
+        }
+    };
+
+    DenoiseState* stL_{nullptr};
+    DenoiseState* stR_{nullptr};
     bool useFallback_{true};
+    bool forceInitFailureForTest_{false};
     int strength_{100};
     uint32_t sampleRate_{48000};
 
-    std::vector<float> inL_;
-    std::vector<float> inR_;
-    std::vector<float> outL_;
-    std::vector<float> outR_;
+    std::array<float, kFrameSize> inL_{};
+    std::array<float, kFrameSize> inR_{};
+    std::array<float, kFrameSize> outL_{};
+    std::array<float, kFrameSize> outR_{};
+    std::array<float, kFrameSize * 2> block48k_{};
 
     std::vector<float> buffer48k_;
-    std::vector<float> block48k_;
     std::vector<float> bufferDst_;
-    std::vector<float> fifoIn48k_;
-    std::vector<float> fifoOut_;
+    FixedFloatFifo fifoIn48k_{};
+    FixedFloatFifo fifoOut_{};
 
     AudioResampler resamplerTo48k_{48000, 48000, 2};
     AudioResampler resamplerFrom48k_{48000, 48000, 2};

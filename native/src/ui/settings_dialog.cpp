@@ -1,10 +1,18 @@
 #include "settings_dialog.hpp"
 #include "../engine/sound_manager.hpp"
+#include "../engine/capture_selection.hpp"
+#include "../engine/process_loopback_capture.hpp"
 #include <windowsx.h>
 #include <shlobj.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <wrl/client.h>
 #include <algorithm>
+#include <cwctype>
 #include <sstream>
 #include <iostream>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <oleacc.h>
 
@@ -15,6 +23,14 @@ namespace herorecorder {
 
 namespace {
 
+struct CaptureAppRow {
+    uint32_t processId{0};
+    std::wstring exePath;
+    std::wstring exeName;
+    std::wstring label;
+    bool checked{false};
+};
+
 struct DialogContext {
     AppSettings* settings{nullptr};
     HWND hDlg{nullptr};
@@ -23,6 +39,7 @@ struct DialogContext {
     HWND hPageAudio{nullptr};
     HWND hPageLibrary{nullptr};
     HWND hPageHotkeys{nullptr};
+    HWND hPageCaptureApps{nullptr};
 
     // General Page
     HWND hEditPath{nullptr};
@@ -61,6 +78,18 @@ struct DialogContext {
     // Shortcuts Page
     HWND hEditHkRec{nullptr};
     HWND hEditHkPause{nullptr};
+
+    // Capture Apps Page
+    HWND hLblAppsStatus{nullptr};
+    HWND hListApps{nullptr};
+    HWND hBtnRefreshApps{nullptr};
+    HWND hEditMicDelay{nullptr};
+    HWND hSpinMicDelay{nullptr};
+    HWND hHintMicDelay{nullptr};
+    std::vector<CaptureAppRow> captureAppRows;
+    bool perAppSupported{false};
+    bool populatingAppsList{false};
+    bool announcedUnavailable{false};
 
     // Cached GDI resources
     HFONT hTitleFont{nullptr};
@@ -126,6 +155,238 @@ constexpr int IDC_BTN_CLR_REC       = 3403;
 constexpr int IDC_EDIT_HK_PAUSE     = 3404;
 constexpr int IDC_BTN_SET_PAUSE     = 3405;
 constexpr int IDC_BTN_CLR_PAUSE     = 3406;
+
+// Capture Apps Page
+constexpr int IDC_LIST_CAPTURE_APPS = 3501;
+constexpr int IDC_BTN_REFRESH_APPS  = 3502;
+constexpr int IDC_EDIT_MIC_DELAY    = 3503;
+constexpr int IDC_SPIN_MIC_DELAY    = 3504;
+
+std::wstring normalize_match_token(const std::wstring& s) {
+    size_t start = 0;
+    size_t end = s.size();
+    while (start < end && (std::iswspace(s[start]) || s[start] == L'"')) ++start;
+    while (end > start && (std::iswspace(s[end - 1]) || s[end - 1] == L'"')) --end;
+    std::wstring out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        out.push_back(static_cast<wchar_t>(std::towlower(s[i])));
+    }
+    return out;
+}
+
+bool row_matches_selection_list(const CaptureAppRow& row, const std::vector<std::wstring>& selected) {
+    if (selected.empty()) return false;
+    std::wstring normPath = normalize_match_token(row.exePath);
+    std::wstring normName = normalize_match_token(row.exeName);
+    std::wstring pidStr = std::to_wstring(row.processId);
+
+    for (const auto& entry : selected) {
+        std::wstring tok = normalize_match_token(entry);
+        if (tok.empty()) continue;
+        if (!normPath.empty() && tok == normPath) return true;
+        if (tok.find(L'\\') == std::wstring::npos && tok.find(L'/') == std::wstring::npos) {
+            if (!normName.empty() && tok == normName) return true;
+            if (row.processId != 0 && tok == pidStr) return true;
+        }
+    }
+    return false;
+}
+
+std::vector<CaptureAppRow> enumerate_audio_session_apps() {
+    using Microsoft::WRL::ComPtr;
+    std::vector<CaptureAppRow> rows;
+
+    // Map PID -> visible top-level window title
+    std::unordered_map<DWORD, std::wstring> pidTitles;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+        int len = GetWindowTextLengthW(hwnd);
+        if (len <= 0) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0) return TRUE;
+        auto* mapPtr = reinterpret_cast<std::unordered_map<DWORD, std::wstring>*>(lp);
+        if (mapPtr->find(pid) == mapPtr->end()) {
+            std::wstring title(static_cast<size_t>(len) + 1, L'\0');
+            int copied = GetWindowTextW(hwnd, title.data(), len + 1);
+            if (copied > 0) {
+                title.resize(static_cast<size_t>(copied));
+                (*mapPtr)[pid] = std::move(title);
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&pidTitles));
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator),
+                                reinterpret_cast<void**>(enumerator.GetAddressOf()))) || !enumerator) {
+        return rows;
+    }
+
+    ComPtr<IMMDeviceCollection> collection;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.GetAddressOf())) || !collection) {
+        return rows;
+    }
+
+    UINT devCount = 0;
+    if (FAILED(collection->GetCount(&devCount))) return rows;
+
+    const DWORD selfPid = GetCurrentProcessId();
+    std::unordered_set<uint32_t> seenPids;
+
+    for (UINT d = 0; d < devCount; ++d) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(collection->Item(d, dev.GetAddressOf())) || !dev) continue;
+
+        ComPtr<IAudioSessionManager2> mgr;
+        if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                 reinterpret_cast<void**>(mgr.GetAddressOf()))) || !mgr) {
+            continue;
+        }
+
+        ComPtr<IAudioSessionEnumerator> senum;
+        if (FAILED(mgr->GetSessionEnumerator(senum.GetAddressOf())) || !senum) continue;
+
+        int sessCount = 0;
+        if (FAILED(senum->GetCount(&sessCount)) || sessCount <= 0) continue;
+
+        for (int i = 0; i < sessCount; ++i) {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(senum->GetSession(i, ctrl.GetAddressOf())) || !ctrl) continue;
+
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+
+            DWORD pid = 0;
+            if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0 || pid == selfPid) continue;
+            if (!seenPids.insert(static_cast<uint32_t>(pid)).second) continue;
+
+            CaptureAppRow row;
+            row.processId = static_cast<uint32_t>(pid);
+
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                wchar_t pathBuf[MAX_PATH * 4]{};
+                DWORD bufLen = static_cast<DWORD>(std::size(pathBuf));
+                if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &bufLen) && bufLen > 0) {
+                    row.exePath.assign(pathBuf, bufLen);
+                    size_t slash = row.exePath.find_last_of(L"\\/");
+                    row.exeName = (slash != std::wstring::npos) ? row.exePath.substr(slash + 1) : row.exePath;
+                }
+                CloseHandle(hProc);
+            }
+
+            auto titleIt = pidTitles.find(pid);
+            if (titleIt != pidTitles.end() && !titleIt->second.empty()) {
+                row.label = titleIt->second;
+            } else if (!row.exeName.empty()) {
+                row.label = row.exeName;
+            } else {
+                LPWSTR disp = nullptr;
+                if (SUCCEEDED(ctrl2->GetDisplayName(&disp)) && disp) {
+                    row.label = disp;
+                    CoTaskMemFree(disp);
+                }
+            }
+            if (row.label.empty()) {
+                row.label = L"Process " + std::to_wstring(pid);
+            }
+
+            rows.push_back(std::move(row));
+        }
+    }
+
+    return rows;
+}
+
+size_t count_checked_apps(const DialogContext* ctx) {
+    if (!ctx) return 0;
+    size_t n = 0;
+    for (const auto& r : ctx->captureAppRows) {
+        if (r.checked) ++n;
+    }
+    return n;
+}
+
+void update_capture_apps_status(DialogContext* ctx) {
+    if (!ctx || !ctx->hLblAppsStatus) return;
+    if (!ctx->perAppSupported) {
+        SetWindowTextW(ctx->hLblAppsStatus, per_app_unavailable_message());
+        return;
+    }
+    size_t checked = count_checked_apps(ctx);
+    if (ctx->captureAppRows.empty()) {
+        SetWindowTextW(ctx->hLblAppsStatus,
+                       L"No running apps with audio sessions found. All system audio will be captured.");
+    } else if (checked == 0) {
+        SetWindowTextW(ctx->hLblAppsStatus,
+                       L"No apps checked. All system audio will be captured.");
+    } else {
+        std::wstring msg = std::to_wstring(checked) + L" of " + std::to_wstring(kMaxPerAppClients) +
+                           (checked == 1 ? L" app selected for capture." : L" apps selected for capture.");
+        SetWindowTextW(ctx->hLblAppsStatus, msg.c_str());
+    }
+}
+
+void populate_capture_apps_list(DialogContext* ctx, const std::vector<std::wstring>& selectedEntries) {
+    if (!ctx || !ctx->hListApps) return;
+    ctx->populatingAppsList = true;
+    ListView_DeleteAllItems(ctx->hListApps);
+    ctx->captureAppRows = enumerate_audio_session_apps();
+
+    size_t checkedSoFar = 0;
+    for (size_t i = 0; i < ctx->captureAppRows.size(); ++i) {
+        auto& row = ctx->captureAppRows[i];
+        if (ctx->perAppSupported && checkedSoFar < kMaxPerAppClients &&
+            row_matches_selection_list(row, selectedEntries)) {
+            row.checked = true;
+            ++checkedSoFar;
+        } else {
+            row.checked = false;
+        }
+
+        LVITEMW lvi{};
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = static_cast<int>(i);
+        lvi.pszText = row.label.data();
+        ListView_InsertItem(ctx->hListApps, &lvi);
+        ListView_SetCheckState(ctx->hListApps, static_cast<int>(i), row.checked ? TRUE : FALSE);
+    }
+
+    if (!ctx->captureAppRows.empty()) {
+        ListView_SetItemState(ctx->hListApps, 0, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    }
+    ctx->populatingAppsList = false;
+    update_capture_apps_status(ctx);
+}
+
+void announce_capture_apps_page_open(DialogContext* ctx) {
+    if (!ctx) return;
+    if (!ctx->perAppSupported) {
+        if (!ctx->announcedUnavailable) {
+            ctx->announcedUnavailable = true;
+            AccessibilityManager::instance().speak(per_app_unavailable_message(), ctx->hDlg);
+        }
+        return;
+    }
+    size_t checked = count_checked_apps(ctx);
+    if (ctx->captureAppRows.empty()) {
+        AccessibilityManager::instance().speak(
+            L"Capture apps. No running apps with audio sessions found. All system audio will be captured.",
+            ctx->hDlg);
+    } else if (checked == 0) {
+        AccessibilityManager::instance().speak(
+            L"Capture apps. No apps checked. All system audio will be captured.",
+            ctx->hDlg);
+    } else {
+        std::wstring msg = L"Capture apps. " + std::to_wstring(checked) +
+                           (checked == 1 ? L" app selected." : L" apps selected.");
+        AccessibilityManager::instance().speak(msg, ctx->hDlg);
+    }
+}
 
 struct KeyCaptureState {
     bool running{true};
@@ -361,25 +622,34 @@ static LRESULT CALLBACK VolumeSliderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wP
 void switch_tab(DialogContext* ctx, int tabIdx) {
     if (!ctx) return;
 
-    ShowWindow(ctx->hPageGeneral, tabIdx == 0 ? SW_SHOW : SW_HIDE);
-    ShowWindow(ctx->hPageAudio,   tabIdx == 1 ? SW_SHOW : SW_HIDE);
-    ShowWindow(ctx->hPageLibrary, tabIdx == 2 ? SW_SHOW : SW_HIDE);
-    ShowWindow(ctx->hPageHotkeys, tabIdx == 3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageGeneral,     tabIdx == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageAudio,       tabIdx == 1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageLibrary,     tabIdx == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageHotkeys,     tabIdx == 3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageCaptureApps, tabIdx == 4 ? SW_SHOW : SW_HIDE);
 
     HWND active = (tabIdx == 0) ? ctx->hPageGeneral :
                   (tabIdx == 1) ? ctx->hPageAudio :
-                  (tabIdx == 2) ? ctx->hPageLibrary : ctx->hPageHotkeys;
+                  (tabIdx == 2) ? ctx->hPageLibrary :
+                  (tabIdx == 3) ? ctx->hPageHotkeys : ctx->hPageCaptureApps;
     SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
 
     InvalidateRect(active, nullptr, TRUE);
     UpdateWindow(active);
     InvalidateRect(ctx->hDlg, nullptr, TRUE);
     UpdateWindow(ctx->hDlg);
+
+    if (tabIdx == SettingsDialog::kTabCaptureApps) {
+        announce_capture_apps_page_open(ctx);
+    }
 }
 
 LRESULT CALLBACK PageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_COMMAND:
+        return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
+
+    case WM_NOTIFY:
         return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
 
     case WM_HSCROLL:
@@ -465,6 +735,44 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
                 switch_tab(ctx, curTab);
             }
             return 0;
+        }
+        if (ctx && nmhdr && nmhdr->idFrom == IDC_LIST_CAPTURE_APPS && !ctx->populatingAppsList) {
+            if (nmhdr->code == LVN_ITEMCHANGING) {
+                auto* pnm = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if (pnm && (pnm->uChanged & LVIF_STATE)) {
+                    int oldCheck = ((pnm->uOldState & LVIS_STATEIMAGEMASK) >> 12);
+                    int newCheck = ((pnm->uNewState & LVIS_STATEIMAGEMASK) >> 12);
+                    if (oldCheck != newCheck && (newCheck == 1 || newCheck == 2)) {
+                        if (!ctx->perAppSupported) {
+                            return TRUE;
+                        }
+                        if (oldCheck == 1 && newCheck == 2 && count_checked_apps(ctx) >= kMaxPerAppClients) {
+                            AccessibilityManager::instance().speak(
+                                L"Six apps selected, the maximum. Clear one before adding another.",
+                                ctx->hDlg);
+                            return TRUE;
+                        }
+                    }
+                }
+                return FALSE;
+            }
+            if (nmhdr->code == LVN_ITEMCHANGED) {
+                auto* pnm = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if (pnm && (pnm->uChanged & LVIF_STATE)) {
+                    int oldCheck = ((pnm->uOldState & LVIS_STATEIMAGEMASK) >> 12);
+                    int newCheck = ((pnm->uNewState & LVIS_STATEIMAGEMASK) >> 12);
+                    if (oldCheck != newCheck && (newCheck == 1 || newCheck == 2) &&
+                        pnm->iItem >= 0 && static_cast<size_t>(pnm->iItem) < ctx->captureAppRows.size()) {
+                        bool nowChecked = (newCheck == 2);
+                        ctx->captureAppRows[static_cast<size_t>(pnm->iItem)].checked = nowChecked;
+                        update_capture_apps_status(ctx);
+                        std::wstring toggleMsg = ctx->captureAppRows[static_cast<size_t>(pnm->iItem)].label +
+                                                 (nowChecked ? L", checked" : L", not checked");
+                        AccessibilityManager::instance().speak(toggleMsg, ctx->hDlg);
+                    }
+                }
+                return 0;
+            }
         }
         break;
     }
@@ -587,6 +895,32 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
 
+        if (id == IDC_EDIT_MIC_DELAY && HIWORD(wParam) == EN_CHANGE && ctx->hSpinMicDelay) {
+            wchar_t buf[32]{};
+            GetWindowTextW(ctx->hEditMicDelay, buf, 32);
+            int val = std::clamp(_wtoi(buf), 0, 500);
+            std::wstring accVal = std::to_wstring(val) + L" milliseconds";
+            AccessibilityManager::instance().set_accessible_value(ctx->hSpinMicDelay, accVal);
+            AccessibilityManager::instance().set_accessible_value(ctx->hEditMicDelay, accVal);
+            HWND hNotify = (GetFocus() == ctx->hEditMicDelay) ? ctx->hEditMicDelay : ctx->hSpinMicDelay;
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hNotify, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_BTN_REFRESH_APPS) {
+            std::vector<std::wstring> currentSel;
+            for (const auto& r : ctx->captureAppRows) {
+                if (r.checked) {
+                    currentSel.push_back(!r.exePath.empty() ? r.exePath : r.exeName);
+                }
+            }
+            populate_capture_apps_list(ctx, currentSel);
+            AccessibilityManager::instance().speak(
+                L"App list refreshed. " + std::to_wstring(ctx->captureAppRows.size()) + L" running.",
+                ctx->hDlg);
+            return 0;
+        }
+
         if (id == IDC_COMBO_RATE && HIWORD(wParam) == CBN_SELCHANGE) {
             wchar_t rateBuf[32]{};
             GetWindowTextW(ctx->hComboRate, rateBuf, 32);
@@ -675,6 +1009,23 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
             ctx->settings->hotkeyRec = ctx->tempRecKey;
             ctx->settings->hotkeyPause = ctx->tempPauseKey;
 
+            // Capture Apps Page
+            if (ctx->hEditMicDelay) {
+                GetWindowTextW(ctx->hEditMicDelay, buf, MAX_PATH);
+                ctx->settings->perAppMicDelayMs = std::clamp(_wtoi(buf), 0, 500);
+            }
+            if (ctx->perAppSupported) {
+                ctx->settings->captureApps.clear();
+                for (const auto& r : ctx->captureAppRows) {
+                    if (r.checked && ctx->settings->captureApps.size() < kMaxPerAppClients) {
+                        std::wstring entry = !r.exePath.empty() ? r.exePath : r.exeName;
+                        if (!entry.empty()) {
+                            ctx->settings->captureApps.push_back(std::move(entry));
+                        }
+                    }
+                }
+            }
+
             ctx->settings->save();
             ctx->saved = true;
             ctx->running = false;
@@ -705,11 +1056,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 } // namespace
 
-bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
+bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab) {
     DialogContext ctx;
     ctx.settings = &settings;
     ctx.tempRecKey = settings.hotkeyRec;
     ctx.tempPauseKey = settings.hotkeyPause;
+    ctx.perAppSupported = is_process_loopback_runtime_supported();
     ctx.hPageBrush = CreateSolidBrush(RGB(15, 23, 42));
     ctx.hDlgBrush = CreateSolidBrush(RGB(11, 18, 30));
 
@@ -771,6 +1123,8 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
     TabCtrl_InsertItem(ctx.hTab, 2, &tie);
     tie.pszText = (LPWSTR)L"Shortcuts";
     TabCtrl_InsertItem(ctx.hTab, 3, &tie);
+    tie.pszText = (LPWSTR)L"Capt&ure apps";
+    TabCtrl_InsertItem(ctx.hTab, 4, &tie);
 
     RECT pageRect{24, 130, 682, 515};
     int pW = pageRect.right - pageRect.left;
@@ -1129,6 +1483,87 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
                                    WS_CHILD | WS_VISIBLE,
                                    145, 125, 485, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
 
+    // -------------------------------------------------------------
+    // Page 5: Capture Apps
+    // -------------------------------------------------------------
+    ctx.hPageCaptureApps = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
+                                           WS_CHILD,
+                                           pageRect.left, pageRect.top, pW, pH,
+                                           hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    HWND hGrpApps = CreateWindowExW(0, L"BUTTON", L"Capture Apps (System Audio)",
+                                    WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                    8, 2, 642, 265, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
+    ctx.hLblAppsStatus = CreateWindowExW(0, L"STATIC", L"",
+                                         WS_CHILD | WS_VISIBLE,
+                                         20, 22, 616, 34, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
+    HWND hLblAppsList = CreateWindowExW(0, L"STATIC", L"Running &apps:",
+                                        WS_CHILD | WS_VISIBLE,
+                                        20, 58, 120, 20, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
+    ctx.hBtnRefreshApps = CreateWindowExW(0, L"BUTTON", L"&Refresh list",
+                                          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                          526, 54, 110, 24, ctx.hPageCaptureApps,
+                                          (HMENU)IDC_BTN_REFRESH_APPS, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hBtnRefreshApps, L"Refresh running apps list");
+
+    ctx.hListApps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                    LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
+                                    20, 82, 616, 174, ctx.hPageCaptureApps,
+                                    (HMENU)IDC_LIST_CAPTURE_APPS, GetModuleHandleW(nullptr), nullptr);
+    ListView_SetExtendedListViewStyle(ctx.hListApps, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    LVCOLUMNW lvc{};
+    lvc.mask = LVCF_WIDTH;
+    lvc.cx = 588;
+    ListView_InsertColumn(ctx.hListApps, 0, &lvc);
+    if (ctx.perAppSupported) {
+        AccessibilityManager::instance().set_accessible_name(
+            ctx.hListApps, L"Capture apps list. Use Up and Down to move, Space to check or uncheck up to 6 apps.");
+    } else {
+        AccessibilityManager::instance().set_accessible_name(
+            ctx.hListApps, L"Capture apps list, unavailable on this Windows version");
+        EnableWindow(ctx.hListApps, FALSE);
+        EnableWindow(ctx.hBtnRefreshApps, FALSE);
+    }
+    populate_capture_apps_list(&ctx, settings.captureApps);
+
+    HWND hGrpDelay = CreateWindowExW(0, L"BUTTON", L"Per-App Sync Delay",
+                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                     8, 274, 642, 102, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
+    HWND hLblMicDelay = CreateWindowExW(0, L"STATIC", L"Microphone &delay while capturing apps (ms):",
+                                        WS_CHILD | WS_VISIBLE,
+                                        20, 300, 310, 22, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+    int clampedDelay = std::clamp(settings.perAppMicDelayMs, 0, 500);
+    ctx.hEditMicDelay = CreateWindowExW(0, L"EDIT", std::to_wstring(clampedDelay).c_str(),
+                                        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | WS_TABSTOP,
+                                        336, 297, 80, 26, ctx.hPageCaptureApps,
+                                        (HMENU)IDC_EDIT_MIC_DELAY, nullptr, nullptr);
+    ctx.hSpinMicDelay = CreateWindowExW(0, UPDOWN_CLASSW, nullptr,
+                                        WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
+                                        0, 0, 0, 0, ctx.hPageCaptureApps,
+                                        (HMENU)IDC_SPIN_MIC_DELAY, nullptr, nullptr);
+    SendMessageW(ctx.hSpinMicDelay, UDM_SETBUDDY, (WPARAM)ctx.hEditMicDelay, 0);
+    SendMessageW(ctx.hSpinMicDelay, UDM_SETRANGE32, 0, 500);
+    SendMessageW(ctx.hSpinMicDelay, UDM_SETPOS32, 0, clampedDelay);
+    AccessibilityManager::instance().set_accessible_name(
+        ctx.hEditMicDelay,
+        L"Microphone delay while capturing apps, in milliseconds, measured per device, 0 turns it off");
+    AccessibilityManager::instance().set_accessible_name(
+        ctx.hSpinMicDelay,
+        L"Microphone delay while capturing apps, in milliseconds, measured per device, 0 turns it off");
+    std::wstring delayAccVal = std::to_wstring(clampedDelay) + L" milliseconds";
+    AccessibilityManager::instance().set_accessible_value(ctx.hEditMicDelay, delayAccVal);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSpinMicDelay, delayAccVal);
+
+    ctx.hHintMicDelay = CreateWindowExW(0, L"STATIC",
+                                        L"Measured per device in milliseconds (0 to 500). Set to 0 to turn off.",
+                                        WS_CHILD | WS_VISIBLE,
+                                        20, 332, 616, 36, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
     // Save & Cancel Buttons on Main Dialog (Bottom Right)
     HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"&Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
                                       470, 526, 95, 32, hDlg, (HMENU)IDC_BTN_CANCEL, nullptr, nullptr);
@@ -1151,6 +1586,9 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
         hGrpPlay, ctx.hComboRate, ctx.hChkConfirmDel, hGrpKeyFlow, hHintKeyFlow,
         // Page 4
         hGrpHk, ctx.hEditHkRec, hBtnSetRec, hBtnClrRec, ctx.hEditHkPause, hBtnSetPause, hBtnClrPause, hHintHk,
+        // Page 5
+        hGrpApps, ctx.hLblAppsStatus, hLblAppsList, ctx.hBtnRefreshApps, ctx.hListApps,
+        hGrpDelay, hLblMicDelay, ctx.hEditMicDelay, ctx.hHintMicDelay,
         // Dialog buttons
         hBtnCancel, hBtnSave
     };
@@ -1185,18 +1623,42 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
         } else if (tabIdx == 3) {
             ctrls = { ctx.hEditHkRec, hBtnSetRec, hBtnClrRec,
                       ctx.hEditHkPause, hBtnSetPause, hBtnClrPause };
+        } else if (tabIdx == 4) {
+            if (IsWindowEnabled(ctx.hListApps)) ctrls.push_back(ctx.hListApps);
+            if (IsWindowEnabled(ctx.hBtnRefreshApps)) ctrls.push_back(ctx.hBtnRefreshApps);
+            ctrls.push_back(ctx.hEditMicDelay);
         }
         return ctrls;
     };
 
+    int startTab = std::clamp(initialTab, 0, SettingsDialog::kTabCaptureApps);
     HWND hPrevFocus = GetFocus();
     EnableWindow(parentHwnd, FALSE);
     ShowWindow(hDlg, SW_SHOW);
-    switch_tab(&ctx, 0);
-    SetFocus(ctx.hTab);
+    TabCtrl_SetCurSel(ctx.hTab, startTab);
+    switch_tab(&ctx, startTab);
+    if (startTab == SettingsDialog::kTabCaptureApps) {
+        if (IsWindowEnabled(ctx.hListApps)) {
+            SetFocus(ctx.hListApps);
+        } else {
+            SetFocus(ctx.hEditMicDelay);
+        }
+    } else {
+        SetFocus(ctx.hTab);
+    }
 
     MSG msg{};
     while (ctx.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_SYSKEYDOWN && (msg.wParam == 'U' || msg.wParam == 'u')) {
+            TabCtrl_SetCurSel(ctx.hTab, SettingsDialog::kTabCaptureApps);
+            switch_tab(&ctx, SettingsDialog::kTabCaptureApps);
+            if (IsWindowEnabled(ctx.hListApps)) {
+                SetFocus(ctx.hListApps);
+            } else {
+                SetFocus(ctx.hEditMicDelay);
+            }
+            continue;
+        }
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_ESCAPE) {
                 break;
@@ -1207,7 +1669,8 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
                     int ctlId = GetDlgCtrlID(hCurFocus);
                     if (ctlId == IDC_BTN_SAVE || ctlId == IDC_BTN_CANCEL || ctlId == IDC_BTN_BROWSE ||
                         ctlId == IDC_BTN_SET_REC || ctlId == IDC_BTN_CLR_REC ||
-                        ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE) {
+                        ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE ||
+                        ctlId == IDC_BTN_REFRESH_APPS) {
                         SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(ctlId, BN_CLICKED), (LPARAM)hCurFocus);
                         continue;
                     }
@@ -1217,11 +1680,15 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
                 HWND hCurFocus = GetFocus();
                 if (hCurFocus) {
                     int ctlId = GetDlgCtrlID(hCurFocus);
-                    if (ctlId == IDC_BTN_CANCEL) {
+                    if (ctlId == IDC_LIST_CAPTURE_APPS) {
+                        // Enter does not close the dialog from inside the Capture apps list.
+                        continue;
+                    } else if (ctlId == IDC_BTN_CANCEL) {
                         ctx.running = false;
                         break;
                     } else if (ctlId == IDC_BTN_BROWSE || ctlId == IDC_BTN_SET_REC || ctlId == IDC_BTN_CLR_REC ||
-                               ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE) {
+                               ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE ||
+                               ctlId == IDC_BTN_REFRESH_APPS) {
                         SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(ctlId, BN_CLICKED), (LPARAM)hCurFocus);
                         continue;
                     } else {

@@ -55,7 +55,7 @@ private:
     void on_pause_clicked();
     void on_stop_clicked();
     void on_preview_clicked();
-    void on_settings_clicked();
+    void on_settings_clicked(int initialTab = 0);
     void on_library_clicked();
     void on_toggle_mic_mute();
     void on_adjust_mic_volume(int delta);

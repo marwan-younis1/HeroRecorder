@@ -28,9 +28,6 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo [3/5] Running Test Suite (HeroRecorderTest.exe)...
-if exist "rnnoise_stereo.dll" (
-    copy /Y "rnnoise_stereo.dll" "build_v3\rnnoise_stereo.dll" >nul
-)
 "build_v3\HeroRecorderTest.exe"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Tests failed! Aborting packaging.
@@ -63,7 +60,7 @@ if defined ISCC_PATH (
 echo [5/5] Creating Portable ZIP and SHA256SUMS.txt...
 set "PORTABLE_ZIP=dist\HeroRecorder_Portable_v3.0.0.zip"
 if exist "%PORTABLE_ZIP%" del /F /Q "%PORTABLE_ZIP%"
-powershell -NoProfile -Command "Compress-Archive -Path 'build_v3\HeroRecorder.exe','rnnoise_stereo.dll','LICENSE','THIRD_PARTY_NOTICES.txt','README.md','TESTERS_README.txt' -DestinationPath '%PORTABLE_ZIP%' -Force"
+powershell -NoProfile -Command "Compress-Archive -Path 'build_v3\HeroRecorder.exe','LICENSE','THIRD_PARTY_NOTICES.txt','README.md','TESTERS_README.txt' -DestinationPath '%PORTABLE_ZIP%' -Force"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Failed to create portable ZIP!
     exit /b %ERRORLEVEL%

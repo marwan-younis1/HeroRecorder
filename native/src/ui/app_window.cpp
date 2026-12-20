@@ -83,6 +83,7 @@ constexpr int IDC_MENU_SETTINGS   = 2202;
 constexpr int IDC_MENU_EXIT       = 2203;
 constexpr int IDC_MENU_ABOUT      = 2204;
 constexpr int IDC_MENU_HELP_KEYS  = 2205;
+constexpr int IDC_MENU_CAPTURE_APPS = 2206;
 
 // Hotkey parser helper
 bool parse_hotkey_string(const std::wstring& str, UINT& outModifiers, UINT& outVk) {
@@ -231,6 +232,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     HMENU hFileMenu = CreatePopupMenu();
     AppendMenuW(hFileMenu, MF_STRING, IDC_MENU_LIB, L"&Library\tCtrl+L");
     AppendMenuW(hFileMenu, MF_STRING, IDC_MENU_SETTINGS, L"&Preferences...\tCtrl+,");
+    AppendMenuW(hFileMenu, MF_STRING, IDC_MENU_CAPTURE_APPS, L"Capture &Apps...\tCtrl+Shift+A");
     AppendMenuW(hFileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFileMenu, MF_STRING, IDC_MENU_EXIT, L"E&xit\tAlt+F4");
     AppendMenuW(hMenuBar_, MF_POPUP, (UINT_PTR)hFileMenu, L"&File");
@@ -315,6 +317,9 @@ int AppWindow::run() {
                 continue;
             } else if (ctrlPressed && !shiftPressed && !altPressed && msg.wParam == VK_OEM_COMMA) {
                 on_settings_clicked();
+                continue;
+            } else if (ctrlPressed && shiftPressed && !altPressed && (msg.wParam == 'A' || msg.wParam == 'a')) {
+                on_settings_clicked(SettingsDialog::kTabCaptureApps);
                 continue;
             }
 
@@ -1296,9 +1301,9 @@ void AppWindow::stop_preview() {
     InvalidateRect(hBtnRecord_, nullptr, TRUE);
 }
 
-void AppWindow::on_settings_clicked() {
+void AppWindow::on_settings_clicked(int initialTab) {
     HWND hPrevFocus = GetFocus();
-    if (SettingsDialog::show(hWnd_, settings_)) {
+    if (SettingsDialog::show(hWnd_, settings_, initialTab)) {
         sync_ui_from_settings();
         register_hotkeys();
         AccessibilityManager::instance().set_live_region(
@@ -1898,6 +1903,9 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case IDC_MENU_SETTINGS:
             on_settings_clicked();
+            return 0;
+        case IDC_MENU_CAPTURE_APPS:
+            on_settings_clicked(SettingsDialog::kTabCaptureApps);
             return 0;
         case IDC_MENU_LIB:
             on_library_clicked();

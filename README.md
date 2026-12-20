@@ -135,18 +135,15 @@ handling, and a live dual-stream recording:
 HeroRecorder's own source is Copyright (c) 2026 Marwan Younis, licensed under
 the MIT License, see [LICENSE](LICENSE).
 
-The denoise stage is built on Xiph.Org's RNNoise, which is BSD-3-Clause. Its
-licence is in [third_party/rnnoise/LICENSE](third_party/rnnoise/LICENSE) and
-travels with the code it covers.
+The neural denoise stage statically links Xiph.Org's RNNoise library
+(BSD-3-Clause), vendored under [third_party/rnnoise](third_party/rnnoise).
+Its licence is in [third_party/rnnoise/COPYING](third_party/rnnoise/COPYING)
+(and [third_party/rnnoise/LICENSE](third_party/rnnoise/LICENSE)) and travels
+with the code it covers. No external plugin DLL is required.
 
-Earlier builds loaded RNNoise through a prebuilt win-rnnoise VST2 plugin,
-`rnnoise_stereo.dll`. That plugin is **not** distributed in this repository and
-is not shipped in any release: it is GPLv3, and its VST2 build also carries
-Steinberg VST2 SDK terms that have not been confirmed, so bundling it inside an
-MIT-licensed program would misstate what a user may do with it.
-
-If RNNoise is not available at runtime, HeroRecorder falls back to its built-in
-noise gate, says so in the interface, and records normally.
+If RNNoise initialization fails at runtime, HeroRecorder falls back to its
+built-in noise gate, announces the fallback in the interface, and records
+normally.
 
 ## Reporting a problem
 

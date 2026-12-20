@@ -1,11 +1,32 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(HeroRecorder LANGUAGES CXX)
+project(HeroRecorder LANGUAGES C CXX)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Vendored Xiph.Org RNNoise static C library (BSD-3-Clause)
+add_library(rnnoise STATIC
+    third_party/rnnoise/src/celt_lpc.c
+    third_party/rnnoise/src/denoise.c
+    third_party/rnnoise/src/kiss_fft.c
+    third_party/rnnoise/src/pitch.c
+    third_party/rnnoise/src/rnn.c
+    third_party/rnnoise/src/rnn_data.c
+    third_party/rnnoise/src/rnn_reader.c
+)
+target_include_directories(rnnoise
+    PUBLIC  third_party/rnnoise/include
+    PRIVATE third_party/rnnoise/src
+)
+target_compile_definitions(rnnoise PRIVATE RNNOISE_BUILD _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+if(MSVC)
+    target_compile_options(rnnoise PRIVATE /W0)
+endif()
 
 # Common Engine Sources
 set(ENGINE_SOURCES
@@ -28,7 +49,7 @@ add_executable(HeroRecorder WIN32
 
 target_compile_definitions(HeroRecorder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(HeroRecorder PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(HeroRecorder PRIVATE ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi windowsapp)
+target_link_libraries(HeroRecorder PRIVATE rnnoise ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi windowsapp)
 
 # Test Harness Executable
 add_executable(HeroRecorderTest
@@ -39,5 +60,4 @@ add_executable(HeroRecorderTest
 
 target_compile_definitions(HeroRecorderTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(HeroRecorderTest PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(HeroRecorderTest PRIVATE ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi)
-
+target_link_libraries(HeroRecorderTest PRIVATE rnnoise ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi)

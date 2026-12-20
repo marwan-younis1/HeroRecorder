@@ -1749,6 +1749,90 @@ void test_per_app_delay_line() {
     std::cout << "PASSED\n";
 }
 
+void test_rnnoise_dry_wet_stereo_and_fallback() {
+    std::cout << "[TEST] Vendored RNNoise Dry/Wet Blend, Stereo Independence & Init Fallback... ";
+
+    // 1. Pure dry/wet blend math (0% = fully dry, 100% = fully wet, clamping)
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, 0) - 0.8f) < 1e-6f);
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, 100) - 0.2f) < 1e-6f);
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, 50) - 0.5f) < 1e-6f);
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, 25) - 0.65f) < 1e-6f);
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, -10) - 0.8f) < 1e-6f);
+    assert(std::abs(RnnoiseEngine::blend_dry_wet(0.8f, 0.2f, 150) - 0.2f) < 1e-6f);
+
+    // 2. Stereo channel independence: L carries signal, R is silence -> R stays silent
+    {
+        RnnoiseEngine eng;
+        assert(eng.initialize(48000));
+        assert(eng.is_available());
+        assert(eng.is_rnnoise_loaded());
+        eng.set_strength(100);
+
+        constexpr uint32_t kFrames = 480;
+        float maxL = 0.0f;
+        float maxR = 0.0f;
+        for (int blk = 0; blk < 10; ++blk) {
+            std::vector<float> buf(kFrames * 2, 0.0f);
+            for (uint32_t i = 0; i < kFrames; ++i) {
+                float t = static_cast<float>(blk * kFrames + i) / 48000.0f;
+                buf[i * 2] = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * t);
+                buf[i * 2 + 1] = 0.0f;
+            }
+            eng.process(buf.data(), kFrames);
+            for (uint32_t i = 0; i < kFrames; ++i) {
+                assert(std::isfinite(buf[i * 2]) && std::isfinite(buf[i * 2 + 1]));
+                maxL = std::max(maxL, std::abs(buf[i * 2]));
+                maxR = std::max(maxR, std::abs(buf[i * 2 + 1]));
+            }
+        }
+        assert(maxL > 0.01f);
+        assert(maxR < 1e-4f);
+
+        // Reverse: R carries signal, L is silence -> L stays silent
+        assert(eng.initialize(48000));
+        eng.set_strength(100);
+        maxL = 0.0f;
+        maxR = 0.0f;
+        for (int blk = 0; blk < 10; ++blk) {
+            std::vector<float> buf(kFrames * 2, 0.0f);
+            for (uint32_t i = 0; i < kFrames; ++i) {
+                float t = static_cast<float>(blk * kFrames + i) / 48000.0f;
+                buf[i * 2] = 0.0f;
+                buf[i * 2 + 1] = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * t);
+            }
+            eng.process(buf.data(), kFrames);
+            for (uint32_t i = 0; i < kFrames; ++i) {
+                assert(std::isfinite(buf[i * 2]) && std::isfinite(buf[i * 2 + 1]));
+                maxL = std::max(maxL, std::abs(buf[i * 2]));
+                maxR = std::max(maxR, std::abs(buf[i * 2 + 1]));
+            }
+        }
+        assert(maxR > 0.01f);
+        assert(maxL < 1e-4f);
+        eng.shutdown();
+    }
+
+    // 3. Fallback when initialization fails
+    {
+        RnnoiseEngine eng;
+        eng.set_force_init_failure_for_test(true);
+        assert(!eng.initialize(48000));
+        assert(!eng.is_available());
+        assert(!eng.is_rnnoise_loaded());
+        eng.set_strength(100);
+
+        // Quiet noise below gate threshold should be attenuated by the fallback noise gate
+        std::vector<float> quiet(480 * 2, 0.0005f);
+        eng.process(quiet.data(), 480);
+        for (float v : quiet) {
+            assert(std::isfinite(v));
+        }
+        assert(std::abs(quiet.back()) < 0.0005f);
+    }
+
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << std::unitbuf;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1773,6 +1857,7 @@ int main() {
     test_com_notification_client_lifetime();
     test_rnnoise_multi_samplerate();
     test_rnnoise_fifo_and_true_bypass();
+    test_rnnoise_dry_wet_stereo_and_fallback();
     test_noise_gate_sample_rate_coefficients();
     test_settings_migration_and_atomic_save();
     test_default_filename_pattern_and_collision_suffix();

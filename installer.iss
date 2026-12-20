@@ -32,9 +32,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "build_v3\HeroRecorder.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "rnnoise_stereo.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "third_party\rnnoise\COPYING"; DestDir: "{app}"; DestName: "RNNOISE_LICENSE.txt"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "TESTERS_README.txt"; DestDir: "{app}"; Flags: ignoreversion
 

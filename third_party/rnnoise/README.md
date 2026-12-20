@@ -1,19 +1,21 @@
-# RNNoise
+# RNNoise (Vendored)
 
-`LICENSE` in this folder is the licence of Xiph.Org's RNNoise library:
-BSD 3-Clause, Copyright (c) 2007-2017, 2024 Jean-Marc Valin, 2023 Amazon,
-2017 Mozilla, 2005-2017 Xiph.Org Foundation, 2003-2004 Mark Borgerding.
+This folder contains the C library sources, public header, trained model data,
+and BSD-3-Clause licence (`COPYING` / `LICENSE`) vendored from Xiph.Org's
+RNNoise repository:
 
-HeroRecorder's denoise stage is built on that library. Once the denoiser is
-built and linked from Xiph RNNoise directly, the library and this licence travel
-together as vendored third-party code.
+- Upstream repository: https://github.com/xiph/rnnoise
+- Pinned upstream commit: `6cbfd53eb348a8d394e0757b4025c6ded34eb2b6` (tag `v0.1.1`)
+- Licence: BSD-3-Clause (`COPYING`, also mirrored in `LICENSE`)
 
-Earlier builds did not link RNNoise directly: they loaded a prebuilt
-win-rnnoise VST2 plugin, `rnnoise_stereo.dll`. That plugin is **not**
-distributed in this repository and is not shipped in any release. Its terms are
-not settled - the win-rnnoise plugin is GPLv3, and VST2 builds also carry
-Steinberg VST2 SDK terms that have not been confirmed - so bundling it inside
-an MIT-licensed program would misstate what a user is allowed to do with it.
+Only the files required to compile `rnnoise` as a static C library are kept
+(`include/rnnoise.h`, `src/*.c`, `src/*.h`, and `COPYING`). Autotools scripts,
+training scripts, examples, and documentation files were omitted. Local MSVC
+compatibility change: five C99 stack VLAs in `src/celt_lpc.c` and `src/pitch.c`
+are guarded with `#ifdef _MSC_VER` using `_alloca`.
 
-If RNNoise is not available at runtime, HeroRecorder falls back to its built-in
-noise gate, says so in the interface, and records normally.
+HeroRecorder compiles and links this library statically into `HeroRecorder.exe`
+and `HeroRecorderTest.exe`. No external RNNoise or VST2 DLL is required or
+distributed. If RNNoise state allocation fails at runtime, HeroRecorder falls
+back to its built-in noise gate, announces the fallback in the interface, and
+records normally.
