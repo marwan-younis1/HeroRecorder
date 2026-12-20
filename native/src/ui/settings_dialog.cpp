@@ -15,7 +15,9 @@
 #include <unordered_set>
 #include <vector>
 #include <oleacc.h>
+#include <dwmapi.h>
 
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "oleacc.lib")
 
@@ -23,8 +25,63 @@ namespace herorecorder {
 
 namespace {
 
+// Unified Dark Modern Color Palette (matches Main Window)
+constexpr COLORREF kDlgBg             = RGB(11, 18, 30);    // #0B121E Canvas
+constexpr COLORREF kDlgHeader         = RGB(17, 28, 49);    // #111C31 Header bar
+constexpr COLORREF kDlgCard           = RGB(15, 23, 42);    // #0F172A Card surface
+constexpr COLORREF kDlgWell           = RGB(9, 16, 29);     // #09101D Inset list surface
+constexpr COLORREF kDlgRowAlt         = RGB(16, 26, 45);    // #101A2D Alternating list row
+constexpr COLORREF kDlgBorder         = RGB(38, 53, 79);    // #26354F Card border
+constexpr COLORREF kDlgDivider        = RGB(30, 41, 59);    // #1E293B Internal divider
+constexpr COLORREF kDlgText           = RGB(241, 245, 249); // #F1F5F9 Primary text
+constexpr COLORREF kDlgSection        = RGB(203, 213, 225); // #CBD5E1 Bold section heading
+constexpr COLORREF kDlgMuted          = RGB(148, 163, 184); // #94A3B8 Secondary label
+constexpr COLORREF kDlgCyan           = RGB(56, 189, 248);  // #38BDF8 Focus ring
+constexpr COLORREF kDlgBtnBlue        = RGB(37, 99, 235);   // #2563EB Primary Save button
+constexpr COLORREF kDlgBtnSlate       = RGB(30, 41, 59);    // #1E293B Secondary button
+constexpr COLORREF kDlgBtnSlateBorder = RGB(71, 85, 105);   // #475569 Secondary border
+
+UINT query_dlg_dpi(HWND hWnd) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32 && hWnd) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
+        if (fn) {
+            UINT d = fn(hWnd);
+            if (d >= 72) return d;
+        }
+    }
+    HDC hdc = GetDC(hWnd);
+    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
+    if (hdc) ReleaseDC(hWnd, hdc);
+    return (d >= 72) ? d : 96;
+}
+
+void adjust_dlg_rect_for_dpi(RECT* rc, DWORD style, BOOL hasMenu, DWORD exStyle, UINT dpi) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto fn = reinterpret_cast<AdjustWindowRectExForDpiFn>(
+            GetProcAddress(hUser32, "AdjustWindowRectExForDpi"));
+        if (fn && fn(rc, style, hasMenu, exStyle, dpi)) {
+            return;
+        }
+    }
+    AdjustWindowRectEx(rc, style, hasMenu, exStyle);
+}
+
+struct PageCardSpec {
+    int y;
+    int h;
+    const wchar_t* title;
+};
+
+constexpr int kPageHeights[5] = { 384, 404, 266, 172, 380 };
+
 struct DialogContext {
     AppSettings* settings{nullptr};
+    UINT dpi{96};
+    int s(int dip) const noexcept { return MulDiv(dip, static_cast<int>(dpi), 96); }
     HWND hDlg{nullptr};
     HWND hTab{nullptr};
     HWND hPageGeneral{nullptr};
@@ -32,6 +89,8 @@ struct DialogContext {
     HWND hPageLibrary{nullptr};
     HWND hPageHotkeys{nullptr};
     HWND hPageCaptureApps{nullptr};
+    HWND hBtnCancel{nullptr};
+    HWND hBtnSave{nullptr};
 
     // General Page
     HWND hEditPath{nullptr};
@@ -86,8 +145,13 @@ struct DialogContext {
     // Cached GDI resources
     HFONT hTitleFont{nullptr};
     HFONT hSubFont{nullptr};
+    HFONT hSectionFont{nullptr};
+    HFONT hBodyFont{nullptr};
+    HFONT hBoldFont{nullptr};
     HBRUSH hPageBrush{nullptr};
     HBRUSH hDlgBrush{nullptr};
+    HBRUSH hHeaderBrush{nullptr};
+    HPEN hBorderPen{nullptr};
 
     std::wstring tempRecKey;
     std::wstring tempPauseKey;
@@ -347,6 +411,10 @@ void populate_capture_apps_list(DialogContext* ctx, const std::vector<std::wstri
         lvi.iItem = static_cast<int>(i);
         lvi.pszText = row.label.data();
         ListView_InsertItem(ctx->hListApps, &lvi);
+        std::wstring procCol = !row.exeName.empty()
+            ? row.exeName
+            : (row.processId != 0 ? (L"PID " + std::to_wstring(row.processId)) : L"");
+        ListView_SetItemText(ctx->hListApps, static_cast<int>(i), 1, procCol.data());
         ListView_SetCheckState(ctx->hListApps, static_cast<int>(i), row.checked ? TRUE : FALSE);
     }
 
@@ -619,8 +687,110 @@ static LRESULT CALLBACK VolumeSliderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wP
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 }
 
+void draw_dlg_button(const DialogContext* ctx, LPDRAWITEMSTRUCT lpDrawItem, bool onCardSurface) {
+    if (!ctx || !lpDrawItem) return;
+    HDC hdc = lpDrawItem->hDC;
+    RECT rc = lpDrawItem->rcItem;
+    bool isPressed = (lpDrawItem->itemState & ODS_SELECTED) != 0;
+    bool isDisabled = (lpDrawItem->itemState & ODS_DISABLED) != 0;
+    bool hasFocus = (lpDrawItem->itemState & ODS_FOCUS) != 0;
+
+    bool isPrimary = (lpDrawItem->CtlID == IDC_BTN_SAVE);
+    COLORREF bgCol = isPrimary ? (isPressed ? RGB(29, 78, 216) : kDlgBtnBlue)
+                               : (isPressed ? RGB(51, 65, 85) : kDlgBtnSlate);
+    COLORREF borderCol = isPrimary ? RGB(96, 165, 250) : kDlgBtnSlateBorder;
+    COLORREF textCol = isPrimary ? RGB(255, 255, 255) : kDlgText;
+
+    if (isDisabled) {
+        bgCol = RGB(30, 41, 59);
+        borderCol = RGB(51, 65, 85);
+        textCol = RGB(100, 116, 139);
+    }
+
+    FillRect(hdc, &rc, onCardSurface ? ctx->hPageBrush : ctx->hDlgBrush);
+
+    int radius = ctx->s(6);
+    HBRUSH btnBrush = CreateSolidBrush(bgCol);
+    HPEN btnPen = CreatePen(PS_SOLID, 1, borderCol);
+    HGDIOBJ ob = SelectObject(hdc, btnBrush);
+    HGDIOBJ op = SelectObject(hdc, btnPen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(btnBrush);
+    DeleteObject(btnPen);
+
+    if (hasFocus && !isDisabled) {
+        int pad = std::max(2, ctx->s(2));
+        HPEN innerPen = CreatePen(PS_SOLID, 1, kDlgBg);
+        HGDIOBJ p1 = SelectObject(hdc, innerPen);
+        HGDIOBJ b1 = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad,
+                  std::max(3, radius - 2), std::max(3, radius - 2));
+        SelectObject(hdc, p1);
+        DeleteObject(innerPen);
+
+        HPEN focusPen = CreatePen(PS_SOLID, std::max(2, ctx->s(2)), kDlgCyan);
+        HGDIOBJ p2 = SelectObject(hdc, focusPen);
+        RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1,
+                  std::max(3, radius - 1), std::max(3, radius - 1));
+        SelectObject(hdc, b1);
+        SelectObject(hdc, p2);
+        DeleteObject(focusPen);
+    }
+
+    wchar_t text[128]{};
+    GetWindowTextW(lpDrawItem->hwndItem, text, 128);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    HGDIOBJ oldFont = SelectObject(hdc, isPrimary ? ctx->hBoldFont : ctx->hBodyFont);
+    RECT textRc = rc;
+    if (isPressed && !isDisabled) OffsetRect(&textRc, 0, 1);
+    DrawTextW(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+}
+
+void resize_dialog_for_tab(DialogContext* ctx, int tabIdx) {
+    if (!ctx || !ctx->hDlg) return;
+    int idx = std::clamp(tabIdx, 0, 4);
+    int pageH = kPageHeights[idx];
+    int tabH = 34 + pageH;
+    int btnY = 104 + pageH + 14;
+    int clientH = btnY + 36 + 16;
+
+    if (ctx->hTab) {
+        SetWindowPos(ctx->hTab, nullptr, ctx->s(20), ctx->s(70), ctx->s(660), ctx->s(tabH),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    HWND pages[5] = { ctx->hPageGeneral, ctx->hPageAudio, ctx->hPageLibrary, ctx->hPageHotkeys, ctx->hPageCaptureApps };
+    for (int i = 0; i < 5; ++i) {
+        if (pages[i]) {
+            SetWindowPos(pages[i], nullptr, ctx->s(24), ctx->s(102), ctx->s(652), ctx->s(kPageHeights[i]),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if (ctx->hBtnCancel) {
+        SetWindowPos(ctx->hBtnCancel, nullptr, ctx->s(432), ctx->s(btnY), ctx->s(112), ctx->s(36),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ctx->hBtnSave) {
+        SetWindowPos(ctx->hBtnSave, nullptr, ctx->s(554), ctx->s(btnY), ctx->s(126), ctx->s(36),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    RECT targetRc{ 0, 0, ctx->s(700), ctx->s(clientH) };
+    DWORD style = static_cast<DWORD>(GetWindowLongW(ctx->hDlg, GWL_STYLE));
+    DWORD exStyle = static_cast<DWORD>(GetWindowLongW(ctx->hDlg, GWL_EXSTYLE));
+    adjust_dlg_rect_for_dpi(&targetRc, style, FALSE, exStyle, ctx->dpi);
+    SetWindowPos(ctx->hDlg, nullptr, 0, 0,
+                 targetRc.right - targetRc.left, targetRc.bottom - targetRc.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void switch_tab(DialogContext* ctx, int tabIdx) {
     if (!ctx) return;
+
+    resize_dialog_for_tab(ctx, tabIdx);
 
     ShowWindow(ctx->hPageGeneral,     tabIdx == 0 ? SW_SHOW : SW_HIDE);
     ShowWindow(ctx->hPageAudio,       tabIdx == 1 ? SW_SHOW : SW_HIDE);
@@ -645,6 +815,7 @@ void switch_tab(DialogContext* ctx, int tabIdx) {
 }
 
 LRESULT CALLBACK PageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(GetParent(hWnd), GWLP_USERDATA));
     switch (msg) {
     case WM_COMMAND:
         return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
@@ -655,12 +826,99 @@ LRESULT CALLBACK PageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_HSCROLL:
         return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
 
+    case WM_DRAWITEM: {
+        auto* lp = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+        if (ctx && lp) {
+            draw_dlg_button(ctx, lp, true);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        if (ctx && ctx->hDlgBrush) {
+            FillRect(hdc, &rc, ctx->hDlgBrush);
+
+            static const PageCardSpec kGeneralCards[] = {
+                { 6,   148, L"STORAGE & NAMING" },
+                { 164, 122, L"AFTER SAVE" },
+                { 296, 82,  L"ALERTS" }
+            };
+            static const PageCardSpec kAudioCards[] = {
+                { 6,   104, L"OUTPUT FORMAT & SAMPLE RATE" },
+                { 120, 102, L"AUDIO LEVELS (0 - 200%)" },
+                { 232, 166, L"VOICE PROCESSING & POST-PROCESSING" }
+            };
+            static const PageCardSpec kLibraryCards[] = {
+                { 6,   102, L"PLAYBACK DEFAULTS" },
+                { 118, 142, L"KEYBOARD FLOW" }
+            };
+            static const PageCardSpec kHotkeyCards[] = {
+                { 6,   160, L"GLOBAL HOTKEYS" }
+            };
+            static const PageCardSpec kCaptureCards[] = {
+                { 6,   266, L"CAPTURE APPS (SYSTEM AUDIO)" },
+                { 282, 92,  L"PER-APP SYNC DELAY" }
+            };
+
+            const PageCardSpec* cards = nullptr;
+            size_t count = 0;
+            if (hWnd == ctx->hPageGeneral)          { cards = kGeneralCards; count = std::size(kGeneralCards); }
+            else if (hWnd == ctx->hPageAudio)       { cards = kAudioCards;   count = std::size(kAudioCards); }
+            else if (hWnd == ctx->hPageLibrary)     { cards = kLibraryCards; count = std::size(kLibraryCards); }
+            else if (hWnd == ctx->hPageHotkeys)     { cards = kHotkeyCards;  count = std::size(kHotkeyCards); }
+            else if (hWnd == ctx->hPageCaptureApps) { cards = kCaptureCards; count = std::size(kCaptureCards); }
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ oldFont = SelectObject(hdc, ctx->hSectionFont);
+            HPEN divPen = CreatePen(PS_SOLID, 1, kDlgDivider);
+            int radius = ctx->s(10);
+
+            for (size_t i = 0; i < count; ++i) {
+                int l = ctx->s(4);
+                int r = ctx->s(648);
+                int t = ctx->s(cards[i].y);
+                int b = ctx->s(cards[i].y + cards[i].h);
+
+                HGDIOBJ ob = SelectObject(hdc, ctx->hPageBrush);
+                HGDIOBJ op = SelectObject(hdc, ctx->hBorderPen);
+                RoundRect(hdc, l, t, r, b, radius, radius);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+
+                SetTextColor(hdc, kDlgSection);
+                TextOutW(hdc, ctx->s(20), ctx->s(cards[i].y + 8),
+                         cards[i].title, static_cast<int>(wcslen(cards[i].title)));
+
+                op = SelectObject(hdc, divPen);
+                MoveToEx(hdc, ctx->s(20), ctx->s(cards[i].y + 28), nullptr);
+                LineTo(hdc, ctx->s(632), ctx->s(cards[i].y + 28));
+                SelectObject(hdc, op);
+            }
+
+            DeleteObject(divPen);
+            SelectObject(hdc, oldFont);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         HDC hdc = (HDC)wParam;
-        SetTextColor(hdc, RGB(226, 232, 240));
-        SetBkColor(hdc, RGB(15, 23, 42));
-        auto* ctx = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(GetParent(hWnd), GWLP_USERDATA));
+        HWND hCtl = (HWND)lParam;
+        SetBkColor(hdc, kDlgCard);
+        bool isValueOrCheck = ctx && (
+            hCtl == ctx->hLblMicVolVal || hCtl == ctx->hLblSysVolVal || hCtl == ctx->hLblDenoiseVal ||
+            hCtl == ctx->hChkAutoLib || hCtl == ctx->hChkReveal || hCtl == ctx->hChkPromptLib ||
+            hCtl == ctx->hChkBeeps || hCtl == ctx->hChkAnnounceLevel || hCtl == ctx->hChkSep ||
+            hCtl == ctx->hChkDenoise || hCtl == ctx->hChkSilence || hCtl == ctx->hChkNormalize ||
+            hCtl == ctx->hChkConfirmDel || hCtl == ctx->hLblAppsStatus);
+        SetTextColor(hdc, isValueOrCheck ? kDlgText : kDlgMuted);
         return (INT_PTR)(ctx && ctx->hPageBrush ? ctx->hPageBrush : GetStockObject(NULL_BRUSH));
     }
 
@@ -674,52 +932,41 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
     DialogContext* ctx = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
 
     switch (msg) {
+    case WM_DRAWITEM: {
+        auto* lp = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+        if (ctx && lp) {
+            draw_dlg_button(ctx, lp, false);
+            return TRUE;
+        }
+        break;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
 
         RECT rcClient;
         GetClientRect(hWnd, &rcClient);
+        if (ctx && ctx->hDlgBrush) {
+            FillRect(hdc, &rcClient, ctx->hDlgBrush);
 
-        HBRUSH hBg = CreateSolidBrush(RGB(11, 18, 30));
-        FillRect(hdc, &rcClient, hBg);
-        DeleteObject(hBg);
+            // Clean dark header bar matching Main Window
+            RECT hdrRc{ 0, 0, rcClient.right, ctx->s(58) };
+            FillRect(hdc, &hdrRc, ctx->hHeaderBrush);
+            HGDIOBJ op = SelectObject(hdc, ctx->hBorderPen);
+            MoveToEx(hdc, 0, ctx->s(58), nullptr);
+            LineTo(hdc, rcClient.right, ctx->s(58));
+            SelectObject(hdc, op);
 
-        // Top Banner Gradient Card: (18, 18) to (rcClient.right - 18, 88)
-        RECT rcBanner{18, 18, rcClient.right - 18, 88};
-        TRIVERTEX vert[2];
-        vert[0].x = rcBanner.left;
-        vert[0].y = rcBanner.top;
-        vert[0].Red = (COLOR16)(30 << 8);
-        vert[0].Green = (COLOR16)(64 << 8);
-        vert[0].Blue = (COLOR16)(175 << 8);
-        vert[0].Alpha = 0;
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ hOldFont = SelectObject(hdc, ctx->hTitleFont);
+            SetTextColor(hdc, RGB(248, 250, 252));
+            TextOutW(hdc, ctx->s(20), ctx->s(8), L"Preferences", 11);
 
-        vert[1].x = rcBanner.right;
-        vert[1].y = rcBanner.bottom;
-        vert[1].Red = (COLOR16)(8 << 8);
-        vert[1].Green = (COLOR16)(145 << 8);
-        vert[1].Blue = (COLOR16)(178 << 8);
-        vert[1].Alpha = 0;
-
-        GRADIENT_RECT gRect{0, 1};
-        GradientFill(hdc, vert, 2, &gRect, 1, GRADIENT_FILL_RECT_H);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(255, 255, 255));
-        HFONT hOldFont = nullptr;
-        if (ctx && ctx->hTitleFont) {
-            hOldFont = (HFONT)SelectObject(hdc, ctx->hTitleFont);
-        }
-        TextOutW(hdc, 35, 28, L"Preferences", 11);
-
-        if (ctx && ctx->hSubFont) {
             SelectObject(hdc, ctx->hSubFont);
-        }
-        SetTextColor(hdc, RGB(220, 235, 250));
-        TextOutW(hdc, 35, 56, L"Configure your recording experience.", 36);
+            SetTextColor(hdc, kDlgMuted);
+            TextOutW(hdc, ctx->s(21), ctx->s(35), L"Configure recording, audio, library, shortcuts, and capture apps.", 65);
 
-        if (hOldFont) {
             SelectObject(hdc, hOldFont);
         }
 
@@ -735,6 +982,24 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
                 switch_tab(ctx, curTab);
             }
             return 0;
+        }
+        if (ctx && nmhdr && nmhdr->idFrom == IDC_LIST_CAPTURE_APPS && nmhdr->code == NM_CUSTOMDRAW) {
+            auto* lvcd = reinterpret_cast<LPNMLVCUSTOMDRAW>(lParam);
+            if (lvcd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                bool selected = (ListView_GetItemState(ctx->hListApps, static_cast<int>(lvcd->nmcd.dwItemSpec), LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                if (selected) {
+                    lvcd->clrTextBk = kDlgBtnBlue;
+                    lvcd->clrText = RGB(255, 255, 255);
+                } else {
+                    lvcd->clrTextBk = ((lvcd->nmcd.dwItemSpec % 2) == 1) ? kDlgRowAlt : kDlgWell;
+                    lvcd->clrText = kDlgText;
+                }
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
         }
         if (ctx && nmhdr && nmhdr->idFrom == IDC_LIST_CAPTURE_APPS && !ctx->populatingAppsList) {
             if (nmhdr->code == LVN_ITEMCHANGING) {
@@ -1069,11 +1334,14 @@ std::vector<CaptureAppRow> enumerate_audio_session_apps() {
 bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab) {
     DialogContext ctx;
     ctx.settings = &settings;
+    ctx.dpi = query_dlg_dpi(parentHwnd);
     ctx.tempRecKey = settings.hotkeyRec;
     ctx.tempPauseKey = settings.hotkeyPause;
     ctx.perAppSupported = is_process_loopback_runtime_supported();
-    ctx.hPageBrush = CreateSolidBrush(RGB(15, 23, 42));
-    ctx.hDlgBrush = CreateSolidBrush(RGB(11, 18, 30));
+    ctx.hPageBrush = CreateSolidBrush(kDlgCard);
+    ctx.hDlgBrush = CreateSolidBrush(kDlgBg);
+    ctx.hHeaderBrush = CreateSolidBrush(kDlgHeader);
+    ctx.hBorderPen = CreatePen(PS_SOLID, 1, kDlgBorder);
 
     static bool s_classesRegistered = false;
     if (!s_classesRegistered) {
@@ -1081,7 +1349,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
         pcx.cbSize = sizeof(WNDCLASSEXW);
         pcx.lpfnWndProc = PageProc;
         pcx.hInstance = GetModuleHandleW(nullptr);
-        pcx.hbrBackground = CreateSolidBrush(RGB(15, 23, 42));
+        pcx.hbrBackground = CreateSolidBrush(kDlgBg);
         pcx.lpszClassName = kSettingsPageClassName;
         RegisterClassExW(&pcx);
 
@@ -1089,42 +1357,62 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
         dcx.cbSize = sizeof(WNDCLASSEXW);
         dcx.lpfnWndProc = SettingsWndProc;
         dcx.hInstance = GetModuleHandleW(nullptr);
-        dcx.hbrBackground = CreateSolidBrush(RGB(11, 18, 30));
+        dcx.hbrBackground = CreateSolidBrush(kDlgBg);
         dcx.lpszClassName = kSettingsDlgClassName;
         RegisterClassExW(&dcx);
 
         s_classesRegistered = true;
     }
 
-    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSettingsDlgClassName, L"Settings",
-                               WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
-                               CW_USEDEFAULT, CW_USEDEFAULT, 720, 600,
-                               parentHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    int startTab = std::clamp(initialTab, 0, SettingsDialog::kTabCaptureApps);
+    const DWORD dlgStyle = WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU;
+    const DWORD dlgExStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT initRc{ 0, 0, ctx.s(700), ctx.s(kPageHeights[startTab] + 170) };
+    adjust_dlg_rect_for_dpi(&initRc, dlgStyle, FALSE, dlgExStyle, ctx.dpi);
+
+    HWND hDlg = CreateWindowExW(dlgExStyle, kSettingsDlgClassName, L"Preferences",
+                                dlgStyle,
+                                CW_USEDEFAULT, CW_USEDEFAULT,
+                                initRc.right - initRc.left, initRc.bottom - initRc.top,
+                                parentHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hDlg) {
         if (ctx.hPageBrush) DeleteObject(ctx.hPageBrush);
         if (ctx.hDlgBrush) DeleteObject(ctx.hDlgBrush);
+        if (ctx.hHeaderBrush) DeleteObject(ctx.hHeaderBrush);
+        if (ctx.hBorderPen) DeleteObject(ctx.hBorderPen);
         return false;
     }
 
     ctx.hDlg = hDlg;
+    ctx.dpi = query_dlg_dpi(hDlg);
     SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&ctx));
 
-    ctx.hTitleFont = CreateFontW(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    BOOL darkTitle = TRUE;
+    DwmSetWindowAttribute(hDlg, 20, &darkTitle, sizeof(darkTitle));
+
+    const int d = static_cast<int>(ctx.dpi);
+    ctx.hTitleFont = CreateFontW(-MulDiv(16, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI");
-    ctx.hSubFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    ctx.hSubFont = CreateFontW(-MulDiv(9, d, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                DEFAULT_PITCH, L"Segoe UI");
+    ctx.hSectionFont = CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH, L"Segoe UI");
+    ctx.hBodyFont = CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH, L"Segoe UI");
+    ctx.hBoldFont = CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH, L"Segoe UI");
+    auto s = [&ctx](int dip) { return ctx.s(dip); };
 
-    HFONT hFont = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH, L"Segoe UI");
-
-    // Tab Control - Placed at (18, 100, 670, 420)
+    // Tab Control
     ctx.hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
-                               18, 100, 670, 420, hDlg, (HMENU)IDC_TAB_MAIN, GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(ctx.hTab, WM_SETFONT, (WPARAM)hFont, TRUE);
+                               s(20), s(70), s(660), s(34 + kPageHeights[startTab]),
+                               hDlg, (HMENU)IDC_TAB_MAIN, GetModuleHandleW(nullptr), nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hTab, L"Settings categories");
 
     TCITEMW tie{};
@@ -1140,40 +1428,32 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     tie.pszText = (LPWSTR)L"Capt&ure apps";
     TabCtrl_InsertItem(ctx.hTab, 4, &tie);
 
-    RECT pageRect{24, 130, 682, 515};
-    int pW = pageRect.right - pageRect.left;
-    int pH = pageRect.bottom - pageRect.top;
-
     // -------------------------------------------------------------
-    // Page 1: General
+    // Page 1: General (pageH = 384)
     // -------------------------------------------------------------
     ctx.hPageGeneral = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
                                        WS_CHILD | WS_VISIBLE,
-                                       pageRect.left, pageRect.top, pW, pH,
+                                       s(24), s(102), s(652), s(kPageHeights[0]),
                                        hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-    // Group 1: Storage and Naming
-    HWND hGrpStore = CreateWindowExW(0, L"BUTTON", L"Storage and Naming",
-                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                     8, 2, 642, 140, ctx.hPageGeneral, nullptr, nullptr, nullptr);
-
+    // Card 1: Storage & Naming
     CreateWindowExW(0, L"STATIC", L"Save &folder:", WS_CHILD | WS_VISIBLE,
-                    20, 24, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+                    s(20), s(40), s(120), s(20), ctx.hPageGeneral, nullptr, nullptr, nullptr);
     std::wstring displaySavePath = settings.savePath.empty() ? AppSettings::get_default_save_path() : settings.savePath;
     ctx.hEditPath = CreateWindowExW(0, L"EDIT", displaySavePath.c_str(),
                                     WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
-                                    135, 22, 410, 26, ctx.hPageGeneral, (HMENU)IDC_EDIT_PATH, nullptr, nullptr);
+                                    s(146), s(37), s(384), s(26), ctx.hPageGeneral, (HMENU)IDC_EDIT_PATH, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditPath, L"Save folder");
     HWND hBtnBrowse = CreateWindowExW(0, L"BUTTON", L"&Browse",
-                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                      555, 22, 85, 26, ctx.hPageGeneral, (HMENU)IDC_BTN_BROWSE, nullptr, nullptr);
+                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      s(540), s(36), s(92), s(28), ctx.hPageGeneral, (HMENU)IDC_BTN_BROWSE, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnBrowse, L"Browse for save folder");
 
     CreateWindowExW(0, L"STATIC", L"Count&down (sec):", WS_CHILD | WS_VISIBLE,
-                    20, 58, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+                    s(20), s(74), s(120), s(20), ctx.hPageGeneral, nullptr, nullptr, nullptr);
     ctx.hEditCount = CreateWindowExW(0, L"EDIT", std::to_wstring(settings.countdownSeconds).c_str(),
                                      WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER,
-                                     135, 56, 75, 24, ctx.hPageGeneral, (HMENU)IDC_EDIT_COUNT, nullptr, nullptr);
+                                     s(146), s(71), s(80), s(26), ctx.hPageGeneral, (HMENU)IDC_EDIT_COUNT, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditCount, L"Countdown seconds");
     ctx.hSpinCount = CreateWindowExW(0, UPDOWN_CLASSW, L"",
                                       WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
@@ -1186,88 +1466,72 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinCount, format_acc_seconds_value(settings.countdownSeconds));
 
     CreateWindowExW(0, L"STATIC", L"Filename &pattern:", WS_CHILD | WS_VISIBLE,
-                    20, 88, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+                    s(20), s(108), s(120), s(20), ctx.hPageGeneral, nullptr, nullptr, nullptr);
     ctx.hEditPattern = CreateWindowExW(0, L"EDIT", settings.filenamePattern.c_str(),
                                        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                                       135, 86, 505, 26, ctx.hPageGeneral, (HMENU)IDC_EDIT_PATTERN, nullptr, nullptr);
+                                       s(146), s(105), s(486), s(26), ctx.hPageGeneral, (HMENU)IDC_EDIT_PATTERN, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditPattern, L"Filename pattern");
-    HWND hHintTokens = CreateWindowExW(0, L"STATIC", L"Available tokens: {title}, {date}, {time}, {type}",
-                                       WS_CHILD | WS_VISIBLE,
-                                       135, 116, 505, 18, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Available tokens: {title}, {date}, {time}, {type}",
+                    WS_CHILD | WS_VISIBLE,
+                    s(146), s(133), s(486), s(18), ctx.hPageGeneral, nullptr, nullptr, nullptr);
 
-    // Group 2: After Save
-    HWND hGrpAfter = CreateWindowExW(0, L"BUTTON", L"After Save",
-                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                     8, 142, 642, 138, ctx.hPageGeneral, nullptr, nullptr, nullptr);
-
+    // Card 2: After Save
     ctx.hChkAutoLib = CreateWindowExW(0, L"BUTTON", L"&Open the library automatically after a successful save",
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                      20, 162, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_AUTO_LIB, nullptr, nullptr);
+                                      s(20), s(198), s(612), s(24), ctx.hPageGeneral, (HMENU)IDC_CHK_AUTO_LIB, nullptr, nullptr);
     SendMessageW(ctx.hChkAutoLib, BM_SETCHECK, settings.autoOpenLibrary ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkAutoLib, L"Open the library automatically after a successful save");
 
     ctx.hChkReveal = CreateWindowExW(0, L"BUTTON", L"&Reveal the new file in Explorer after saving",
                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                     20, 188, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_REVEAL, nullptr, nullptr);
+                                     s(20), s(226), s(612), s(24), ctx.hPageGeneral, (HMENU)IDC_CHK_REVEAL, nullptr, nullptr);
     SendMessageW(ctx.hChkReveal, BM_SETCHECK, settings.revealInFolderAfterSave ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkReveal, L"Reveal the new file in Explorer after saving");
 
     ctx.hChkPromptLib = CreateWindowExW(0, L"BUTTON", L"Pro&mpt to open library if neither of the above are checked",
                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                        20, 214, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_PROMPT_LIB, nullptr, nullptr);
+                                        s(20), s(254), s(612), s(24), ctx.hPageGeneral, (HMENU)IDC_CHK_PROMPT_LIB, nullptr, nullptr);
     SendMessageW(ctx.hChkPromptLib, BM_SETCHECK, settings.promptOpenLibrary ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkPromptLib, L"Prompt to open library if neither of the above are checked");
 
-    HWND hHintAfter = CreateWindowExW(0, L"STATIC", L"If both are enabled, the library opens first and Explorer reveal stays optional for manual use.",
-                                      WS_CHILD | WS_VISIBLE,
-                                      20, 240, 615, 34, ctx.hPageGeneral, nullptr, nullptr, nullptr);
-
-    // Group 3: Alerts
-    HWND hGrpAlerts = CreateWindowExW(0, L"BUTTON", L"Alerts",
-                                      WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                      8, 286, 642, 86, ctx.hPageGeneral, nullptr, nullptr, nullptr);
-
+    // Card 3: Alerts
     ctx.hChkBeeps = CreateWindowExW(0, L"BUTTON", L"Play feedbac&k beeps for start, stop, pause, and resume",
                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                    20, 308, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_BEEPS, nullptr, nullptr);
+                                    s(20), s(328), s(612), s(24), ctx.hPageGeneral, (HMENU)IDC_CHK_BEEPS, nullptr, nullptr);
     SendMessageW(ctx.hChkBeeps, BM_SETCHECK, settings.playBeeps ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkBeeps, L"Play feedback beeps for start, stop, pause, and resume");
 
     ctx.hChkAnnounceLevel = CreateWindowExW(0, L"BUTTON", L"&Announce level continuously while recording",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                            20, 336, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_ANNOUNCE_LEVEL, nullptr, nullptr);
+                                            s(20), s(352), s(612), s(24), ctx.hPageGeneral, (HMENU)IDC_CHK_ANNOUNCE_LEVEL, nullptr, nullptr);
     SendMessageW(ctx.hChkAnnounceLevel, BM_SETCHECK, settings.announceLevelContinuously ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkAnnounceLevel, L"Announce level continuously while recording");
 
     // -------------------------------------------------------------
-    // Page 2: Audio (Output Format, Sample Rate, Audio Levels, Voice Processing)
+    // Page 2: Audio (pageH = 404)
     // -------------------------------------------------------------
     ctx.hPageAudio = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
                                      WS_CHILD,
-                                     pageRect.left, pageRect.top, pW, pH,
+                                     s(24), s(102), s(652), s(kPageHeights[1]),
                                      hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-    // Group 1: Output Format & Sample Rate
-    HWND hGrpOut = CreateWindowExW(0, L"BUTTON", L"Output Format & Sample Rate",
-                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                   8, 2, 642, 95, ctx.hPageAudio, nullptr, nullptr, nullptr);
-
+    // Card 1: Output Format & Sample Rate (wide Sample rate combo so "48000 Hz" never clips)
     CreateWindowExW(0, L"STATIC", L"&Format:", WS_CHILD | WS_VISIBLE,
-                    20, 22, 55, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                    s(20), s(40), s(60), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hComboFmt = CreateWindowExW(0, L"COMBOBOX", L"",
                                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                    75, 20, 100, 120, ctx.hPageAudio, (HMENU)IDC_COMBO_FMT, nullptr, nullptr);
+                                    s(84), s(36), s(96), s(150), ctx.hPageAudio, (HMENU)IDC_COMBO_FMT, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hComboFmt, L"Output format");
     SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"MP3");
     SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"WAV");
     SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"AAC");
     SendMessageW(ctx.hComboFmt, CB_SELECTSTRING, -1, (LPARAM)settings.format.c_str());
 
-    CreateWindowExW(0, L"STATIC", L"Sample &rate:", WS_CHILD | WS_VISIBLE,
-                    185, 22, 80, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hLblSr = CreateWindowExW(0, L"STATIC", L"Sample &rate:", WS_CHILD | WS_VISIBLE,
+                                 s(194), s(40), s(92), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hComboSr = CreateWindowExW(0, L"COMBOBOX", L"",
                                    WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                   270, 20, 120, 150, ctx.hPageAudio, (HMENU)IDC_COMBO_SR, nullptr, nullptr);
+                                   s(290), s(36), s(136), s(180), ctx.hPageAudio, (HMENU)IDC_COMBO_SR, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hComboSr, L"Sample rate");
     SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"16000 Hz");
     SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"22050 Hz");
@@ -1281,10 +1545,10 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     }
 
     ctx.hLblBit = CreateWindowExW(0, L"STATIC", L"&Bitrate:", WS_CHILD | WS_VISIBLE,
-                                  400, 22, 50, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                                  s(440), s(40), s(58), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hComboBit = CreateWindowExW(0, L"COMBOBOX", L"",
                                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                    455, 20, 120, 120, ctx.hPageAudio, (HMENU)IDC_COMBO_BIT, nullptr, nullptr);
+                                    s(502), s(36), s(130), s(150), ctx.hPageAudio, (HMENU)IDC_COMBO_BIT, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hComboBit, L"Bitrate");
     SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"128k");
     SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"192k");
@@ -1294,20 +1558,16 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
 
     ctx.hChkSep = CreateWindowExW(0, L"BUTTON", L"Also save separate mic and system &tracks when both are recorded",
                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                  20, 56, 615, 24, ctx.hPageAudio, (HMENU)IDC_CHK_SEP, nullptr, nullptr);
+                                  s(20), s(74), s(612), s(24), ctx.hPageAudio, (HMENU)IDC_CHK_SEP, nullptr, nullptr);
     SendMessageW(ctx.hChkSep, BM_SETCHECK, settings.separateTracks ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkSep, L"Also save separate mic and system tracks when both are recorded");
 
-    // Group 2: Audio Volume Levels & Boost
-    HWND hGrpVol = CreateWindowExW(0, L"BUTTON", L"Audio Volume Levels & Boost (0 - 200%)",
-                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                   8, 102, 642, 92, ctx.hPageAudio, nullptr, nullptr, nullptr);
-
+    // Card 2: Audio Levels (aligned slider column)
     CreateWindowExW(0, L"STATIC", L"&Mic Volume:", WS_CHILD | WS_VISIBLE,
-                    20, 124, 85, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                    s(20), s(154), s(114), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hSliderMicVol = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
-                                        110, 123, 395, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_MIC_VOL, nullptr, nullptr);
+                                        s(140), s(150), s(392), s(26), ctx.hPageAudio, (HMENU)IDC_SLIDER_MIC_VOL, nullptr, nullptr);
     SendMessageW(ctx.hSliderMicVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
     SendMessageW(ctx.hSliderMicVol, TBM_SETTICFREQ, 10, 0);
     SendMessageW(ctx.hSliderMicVol, TBM_SETLINESIZE, 0, 1);
@@ -1316,14 +1576,14 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     SetWindowSubclass(ctx.hSliderMicVol, VolumeSliderSubclassProc, 201, 0);
 
     ctx.hLblMicVolVal = CreateWindowExW(0, L"STATIC", format_volume_label(settings.micVolume).c_str(),
-                                        WS_CHILD | WS_VISIBLE,
-                                        515, 124, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                                        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                        s(538), s(154), s(94), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
 
     CreateWindowExW(0, L"STATIC", L"S&ystem Volume:", WS_CHILD | WS_VISIBLE,
-                    20, 158, 85, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                    s(20), s(188), s(114), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hSliderSysVol = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
-                                        110, 157, 395, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_SYS_VOL, nullptr, nullptr);
+                                        s(140), s(184), s(392), s(26), ctx.hPageAudio, (HMENU)IDC_SLIDER_SYS_VOL, nullptr, nullptr);
     SendMessageW(ctx.hSliderSysVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
     SendMessageW(ctx.hSliderSysVol, TBM_SETTICFREQ, 10, 0);
     SendMessageW(ctx.hSliderSysVol, TBM_SETLINESIZE, 0, 1);
@@ -1332,25 +1592,21 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     SetWindowSubclass(ctx.hSliderSysVol, VolumeSliderSubclassProc, 202, 0);
 
     ctx.hLblSysVolVal = CreateWindowExW(0, L"STATIC", format_volume_label(settings.systemVolume).c_str(),
-                                        WS_CHILD | WS_VISIBLE,
-                                        515, 158, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                                        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                        s(538), s(188), s(94), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
 
-    // Group 3: Voice Processing & RNNoise
-    HWND hGrpVoice = CreateWindowExW(0, L"BUTTON", L"Voice Processing & Options",
-                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                     8, 200, 642, 205, ctx.hPageAudio, nullptr, nullptr, nullptr);
-
+    // Card 3: Voice Processing & Post-Processing
     ctx.hChkDenoise = CreateWindowExW(0, L"BUTTON", L"&Enable win-rnnoise neural voice cleanup on the microphone track",
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                      20, 222, 615, 22, ctx.hPageAudio, (HMENU)IDC_CHK_DENOISE, nullptr, nullptr);
+                                      s(20), s(264), s(612), s(24), ctx.hPageAudio, (HMENU)IDC_CHK_DENOISE, nullptr, nullptr);
     SendMessageW(ctx.hChkDenoise, BM_SETCHECK, settings.enableDenoise ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkDenoise, L"Enable win-rnnoise neural voice cleanup on the microphone track");
 
     CreateWindowExW(0, L"STATIC", L"&Denoise:", WS_CHILD | WS_VISIBLE,
-                    20, 248, 65, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                    s(20), s(296), s(114), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hSliderDenoise = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                         90, 247, 415, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_DENOISE, nullptr, nullptr);
+                                         s(140), s(292), s(392), s(26), ctx.hPageAudio, (HMENU)IDC_SLIDER_DENOISE, nullptr, nullptr);
     SendMessageW(ctx.hSliderDenoise, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageW(ctx.hSliderDenoise, TBM_SETLINESIZE, 0, 1);
     SendMessageW(ctx.hSliderDenoise, TBM_SETPAGESIZE, 0, 10);
@@ -1359,14 +1615,14 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     EnableWindow(ctx.hSliderDenoise, settings.enableDenoise ? TRUE : FALSE);
 
     ctx.hLblDenoiseVal = CreateWindowExW(0, L"STATIC", (std::to_wstring(settings.denoiseStrength) + L"%").c_str(),
-                                         WS_CHILD | WS_VISIBLE,
-                                         515, 248, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                                         WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                         s(538), s(296), s(94), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
 
     CreateWindowExW(0, L"STATIC", L"Mic &gain boost (dB):", WS_CHILD | WS_VISIBLE,
-                    20, 308, 130, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+                    s(20), s(332), s(144), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
     ctx.hEditBoost = CreateWindowExW(0, L"EDIT", std::to_wstring(settings.micBoostDb).c_str(),
                                      WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER,
-                                     155, 306, 55, 24, ctx.hPageAudio, (HMENU)IDC_EDIT_BOOST, nullptr, nullptr);
+                                     s(170), s(328), s(76), s(26), ctx.hPageAudio, (HMENU)IDC_EDIT_BOOST, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditBoost, L"Mic gain boost");
     AccessibilityManager::instance().set_accessible_value(ctx.hEditBoost, format_acc_db_value(settings.micBoostDb));
     ctx.hSpinBoost = CreateWindowExW(0, UPDOWN_CLASSW, L"",
@@ -1379,19 +1635,19 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     AccessibilityManager::instance().set_accessible_role(ctx.hSpinBoost, ROLE_SYSTEM_SPINBUTTON);
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinBoost, format_acc_db_value(settings.micBoostDb));
 
-    HWND hHintLevels = CreateWindowExW(0, L"STATIC", L"100% is normal volume. 101% - 200% provides extra gain boost.",
-                                       WS_CHILD | WS_VISIBLE,
-                                       225, 308, 410, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    CreateWindowExW(0, L"STATIC", L"100% is normal. 101% - 200% adds gain boost.",
+                    WS_CHILD | WS_VISIBLE,
+                    s(260), s(332), s(372), s(20), ctx.hPageAudio, nullptr, nullptr, nullptr);
 
     ctx.hChkSilence = CreateWindowExW(0, L"BUTTON", L"Sk&ip silent segments during post-processing",
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                      20, 340, 310, 22, ctx.hPageAudio, (HMENU)IDC_CHK_SILENCE, nullptr, nullptr);
+                                      s(20), s(364), s(304), s(24), ctx.hPageAudio, (HMENU)IDC_CHK_SILENCE, nullptr, nullptr);
     SendMessageW(ctx.hChkSilence, BM_SETCHECK, settings.skipSilence ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkSilence, L"Skip silent segments during post-processing");
 
     ctx.hChkNormalize = CreateWindowExW(0, L"BUTTON", L"&Normalize audio peak level (-1 dBFS)",
                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                        340, 340, 295, 22, ctx.hPageAudio, (HMENU)IDC_CHK_NORMALIZE, nullptr, nullptr);
+                                        s(332), s(364), s(300), s(24), ctx.hPageAudio, (HMENU)IDC_CHK_NORMALIZE, nullptr, nullptr);
     SendMessageW(ctx.hChkNormalize, BM_SETCHECK, settings.normalizeAudio ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkNormalize, L"Normalize audio peak level (-1 dBFS)");
 
@@ -1406,23 +1662,19 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     AccessibilityManager::instance().set_accessible_value(ctx.hSliderDenoise, format_acc_percent_value(settings.denoiseStrength));
 
     // -------------------------------------------------------------
-    // Page 3: Library
+    // Page 3: Library (pageH = 266)
     // -------------------------------------------------------------
     ctx.hPageLibrary = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
                                        WS_CHILD,
-                                       pageRect.left, pageRect.top, pW, pH,
+                                       s(24), s(102), s(652), s(kPageHeights[2]),
                                        hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-    // Group 1: Playback Defaults
-    HWND hGrpPlay = CreateWindowExW(0, L"BUTTON", L"Playback Defaults",
-                                    WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                    8, 2, 642, 110, ctx.hPageLibrary, nullptr, nullptr, nullptr);
-
+    // Card 1: Playback Defaults
     CreateWindowExW(0, L"STATIC", L"&Default speed:", WS_CHILD | WS_VISIBLE,
-                    20, 28, 110, 20, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+                    s(20), s(40), s(116), s(20), ctx.hPageLibrary, nullptr, nullptr, nullptr);
     ctx.hComboRate = CreateWindowExW(0, L"COMBOBOX", L"",
                                      WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                     135, 26, 120, 140, ctx.hPageLibrary, (HMENU)IDC_COMBO_RATE, nullptr, nullptr);
+                                     s(142), s(36), s(130), s(160), ctx.hPageLibrary, (HMENU)IDC_COMBO_RATE, nullptr, nullptr);
     SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"0.5x");
     SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"0.75x");
     SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"1.0x");
@@ -1436,105 +1688,115 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
 
     ctx.hChkConfirmDel = CreateWindowExW(0, L"BUTTON", L"Con&firm before permanently deleting recordings",
                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                         20, 68, 615, 24, ctx.hPageLibrary, (HMENU)IDC_CHK_CONFIRM_DEL, nullptr, nullptr);
+                                         s(20), s(74), s(612), s(24), ctx.hPageLibrary, (HMENU)IDC_CHK_CONFIRM_DEL, nullptr, nullptr);
     SendMessageW(ctx.hChkConfirmDel, BM_SETCHECK, settings.confirmDelete ? BST_CHECKED : BST_UNCHECKED, 0);
     AccessibilityManager::instance().set_accessible_name(ctx.hChkConfirmDel, L"Confirm before permanently deleting recordings");
 
-    // Group 2: Keyboard Flow
-    HWND hGrpKeyFlow = CreateWindowExW(0, L"BUTTON", L"Keyboard Flow",
-                                       WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                       8, 120, 642, 100, ctx.hPageLibrary, nullptr, nullptr, nullptr);
-    HWND hHintKeyFlow = CreateWindowExW(0, L"STATIC",
-                                        L"Key bindings in Library:\n"
-                                        L"- Enter / Space: Play or Pause selected recording\n"
-                                        L"- Escape: Close library panel and return to Main Window\n"
-                                        L"- Delete: Remove selected recording\n"
-                                        L"- Ctrl + C: Copy file path to clipboard",
-                                        WS_CHILD | WS_VISIBLE,
-                                        20, 142, 615, 70, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+    // Card 2: Keyboard Flow (two aligned columns: key + action, one shortcut per line)
+    struct ShortcutRow { const wchar_t* key; const wchar_t* desc; };
+    static const ShortcutRow kLibShortcuts[] = {
+        { L"Enter / Space", L"Play or pause selected recording" },
+        { L"Escape",        L"Close library panel and return to main window" },
+        { L"Delete",        L"Remove selected recording" },
+        { L"Ctrl + C",      L"Copy file path to clipboard" }
+    };
+    std::vector<HWND> boldKeyLabels;
+    for (size_t i = 0; i < std::size(kLibShortcuts); ++i) {
+        int rowY = 152 + static_cast<int>(i) * 26;
+        HWND hKey = CreateWindowExW(0, L"STATIC", kLibShortcuts[i].key, WS_CHILD | WS_VISIBLE,
+                                    s(20), s(rowY), s(130), s(20), ctx.hPageLibrary, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", kLibShortcuts[i].desc, WS_CHILD | WS_VISIBLE,
+                        s(158), s(rowY), s(474), s(20), ctx.hPageLibrary, nullptr, nullptr, nullptr);
+        boldKeyLabels.push_back(hKey);
+    }
 
     // -------------------------------------------------------------
-    // Page 4: Shortcuts
+    // Page 4: Shortcuts (pageH = 172)
     // -------------------------------------------------------------
     ctx.hPageHotkeys = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
                                        WS_CHILD,
-                                       pageRect.left, pageRect.top, pW, pH,
+                                       s(24), s(102), s(652), s(kPageHeights[3]),
                                        hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
 
-    HWND hGrpHk = CreateWindowExW(0, L"BUTTON", L"Global Hotkeys",
-                                  WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                  8, 2, 642, 160, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
-
     CreateWindowExW(0, L"STATIC", L"St&art / Stop:", WS_CHILD | WS_VISIBLE,
-                    20, 36, 120, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+                    s(20), s(44), s(124), s(20), ctx.hPageHotkeys, nullptr, nullptr, nullptr);
     ctx.hEditHkRec = CreateWindowExW(0, L"EDIT", ctx.tempRecKey.c_str(),
                                      WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | WS_TABSTOP,
-                                     145, 34, 360, 28, ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_REC, nullptr, nullptr);
+                                     s(150), s(40), s(326), s(28), ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_REC, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditHkRec, L"Start or Stop global hotkey");
     HWND hBtnSetRec = CreateWindowExW(0, L"BUTTON", L"S&et",
-                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                      515, 34, 60, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_REC, nullptr, nullptr);
+                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      s(486), s(40), s(66), s(28), ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_REC, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnSetRec, L"Set Start or Stop hotkey");
     HWND hBtnClrRec = CreateWindowExW(0, L"BUTTON", L"&X",
-                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                      585, 34, 45, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_REC, nullptr, nullptr);
+                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      s(560), s(40), s(72), s(28), ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_REC, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnClrRec, L"Clear Start or Stop hotkey");
 
     CreateWindowExW(0, L"STATIC", L"&Pause / Resume:", WS_CHILD | WS_VISIBLE,
-                    20, 80, 120, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+                    s(20), s(84), s(124), s(20), ctx.hPageHotkeys, nullptr, nullptr, nullptr);
     ctx.hEditHkPause = CreateWindowExW(0, L"EDIT", ctx.tempPauseKey.c_str(),
                                        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | WS_TABSTOP,
-                                       145, 78, 360, 28, ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_PAUSE, nullptr, nullptr);
+                                       s(150), s(80), s(326), s(28), ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_PAUSE, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hEditHkPause, L"Pause or Resume global hotkey");
     HWND hBtnSetPause = CreateWindowExW(0, L"BUTTON", L"Se&t",
-                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                        515, 78, 60, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_PAUSE, nullptr, nullptr);
+                                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                        s(486), s(80), s(66), s(28), ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_PAUSE, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnSetPause, L"Set Pause or Resume hotkey");
     HWND hBtnClrPause = CreateWindowExW(0, L"BUTTON", L"Clear (&Z)",
-                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                        585, 78, 55, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_PAUSE, nullptr, nullptr);
+                                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                        s(560), s(80), s(72), s(28), ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_PAUSE, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnClrPause, L"Clear Pause or Resume hotkey");
 
-    HWND hHintHk = CreateWindowExW(0, L"STATIC", L"Keep shortcuts distinct to avoid accidental actions.",
-                                   WS_CHILD | WS_VISIBLE,
-                                   145, 125, 485, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+    CreateWindowExW(0, L"STATIC", L"Keep shortcuts distinct to avoid accidental actions.",
+                    WS_CHILD | WS_VISIBLE,
+                    s(150), s(122), s(482), s(20), ctx.hPageHotkeys, nullptr, nullptr, nullptr);
 
     // -------------------------------------------------------------
-    // Page 5: Capture Apps
+    // Page 5: Capture Apps (pageH = 380)
     // -------------------------------------------------------------
     ctx.hPageCaptureApps = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
                                            WS_CHILD,
-                                           pageRect.left, pageRect.top, pW, pH,
+                                           s(24), s(102), s(652), s(kPageHeights[4]),
                                            hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
-
-    HWND hGrpApps = CreateWindowExW(0, L"BUTTON", L"Capture Apps (System Audio)",
-                                    WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                    8, 2, 642, 265, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 
     ctx.hLblAppsStatus = CreateWindowExW(0, L"STATIC", L"",
                                          WS_CHILD | WS_VISIBLE,
-                                         20, 22, 616, 34, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
-
-    HWND hLblAppsList = CreateWindowExW(0, L"STATIC", L"Running &apps:",
-                                        WS_CHILD | WS_VISIBLE,
-                                        20, 58, 120, 20, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+                                         s(20), s(38), s(476), s(22), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 
     ctx.hBtnRefreshApps = CreateWindowExW(0, L"BUTTON", L"&Refresh list",
-                                          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                          526, 54, 110, 24, ctx.hPageCaptureApps,
+                                          WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                          s(504), s(34), s(128), s(28), ctx.hPageCaptureApps,
                                           (HMENU)IDC_BTN_REFRESH_APPS, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hBtnRefreshApps, L"Refresh running apps list");
 
+    CreateWindowExW(0, L"STATIC", L"Running &apps:",
+                    WS_CHILD | WS_VISIBLE,
+                    s(20), s(66), s(140), s(20), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+
     ctx.hListApps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-                                    LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
-                                    20, 82, 616, 174, ctx.hPageCaptureApps,
+                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP |
+                                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                    s(20), s(90), s(612), s(170), ctx.hPageCaptureApps,
                                     (HMENU)IDC_LIST_CAPTURE_APPS, GetModuleHandleW(nullptr), nullptr);
-    ListView_SetExtendedListViewStyle(ctx.hListApps, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
-    LVCOLUMNW lvc{};
-    lvc.mask = LVCF_WIDTH;
-    lvc.cx = 588;
-    ListView_InsertColumn(ctx.hListApps, 0, &lvc);
+    ListView_SetExtendedListViewStyle(
+        ctx.hListApps, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(ctx.hListApps, kDlgWell);
+    ListView_SetTextBkColor(ctx.hListApps, kDlgWell);
+    ListView_SetTextColor(ctx.hListApps, kDlgText);
+    {
+        LVCOLUMNW lvc{};
+        lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        lvc.iSubItem = 0;
+        lvc.pszText = const_cast<wchar_t*>(L"Application");
+        lvc.cx = s(404);
+        ListView_InsertColumn(ctx.hListApps, 0, &lvc);
+
+        lvc.iSubItem = 1;
+        lvc.pszText = const_cast<wchar_t*>(L"Process");
+        lvc.cx = s(180);
+        ListView_InsertColumn(ctx.hListApps, 1, &lvc);
+    }
     if (ctx.perAppSupported) {
         AccessibilityManager::instance().set_accessible_name(ctx.hListApps, L"Capture apps");
     } else {
@@ -1545,17 +1807,14 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     }
     populate_capture_apps_list(&ctx, settings.captureApps);
 
-    HWND hGrpDelay = CreateWindowExW(0, L"BUTTON", L"Per-App Sync Delay",
-                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                     8, 274, 642, 102, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
-
-    HWND hLblMicDelay = CreateWindowExW(0, L"STATIC", L"Microphone &delay while capturing apps (ms):",
-                                        WS_CHILD | WS_VISIBLE,
-                                        20, 300, 310, 22, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+    // Card 2: Per-App Sync Delay
+    CreateWindowExW(0, L"STATIC", L"Microphone &delay while capturing apps (ms):",
+                    WS_CHILD | WS_VISIBLE,
+                    s(20), s(316), s(316), s(20), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
     int clampedDelay = std::clamp(settings.perAppMicDelayMs, 0, 500);
     ctx.hEditMicDelay = CreateWindowExW(0, L"EDIT", std::to_wstring(clampedDelay).c_str(),
                                         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | WS_TABSTOP,
-                                        336, 297, 80, 26, ctx.hPageCaptureApps,
+                                        s(344), s(312), s(84), s(26), ctx.hPageCaptureApps,
                                         (HMENU)IDC_EDIT_MIC_DELAY, nullptr, nullptr);
     ctx.hSpinMicDelay = CreateWindowExW(0, UPDOWN_CLASSW, nullptr,
                                         WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
@@ -1577,40 +1836,33 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     ctx.hHintMicDelay = CreateWindowExW(0, L"STATIC",
                                         L"0 to 500 ms. 0 turns it off.",
                                         WS_CHILD | WS_VISIBLE,
-                                        20, 332, 616, 36, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
+                                        s(20), s(344), s(612), s(20), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 
-    // Save & Cancel Buttons on Main Dialog (Bottom Right)
-    HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"&Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                      470, 526, 95, 32, hDlg, (HMENU)IDC_BTN_CANCEL, nullptr, nullptr);
+    // Save & Cancel Buttons on Main Dialog (positioned dynamically per tab by resize_dialog_for_tab)
+    HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"&Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      s(432), s(500), s(112), s(36), hDlg, (HMENU)IDC_BTN_CANCEL, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnCancel, L"Cancel");
-    HWND hBtnSave = CreateWindowExW(0, L"BUTTON", L"&Save Settings", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                                    575, 526, 115, 32, hDlg, (HMENU)IDC_BTN_SAVE, nullptr, nullptr);
+    ctx.hBtnCancel = hBtnCancel;
+
+    HWND hBtnSave = CreateWindowExW(0, L"BUTTON", L"&Save Settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                    s(554), s(500), s(126), s(36), hDlg, (HMENU)IDC_BTN_SAVE, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnSave, L"Save Settings");
+    ctx.hBtnSave = hBtnSave;
 
-    HWND allControls[] = {
-        ctx.hTab,
-        // Page 1
-        hGrpStore, ctx.hEditPath, hBtnBrowse, ctx.hEditCount, ctx.hEditPattern, hHintTokens,
-        hGrpAfter, ctx.hChkAutoLib, ctx.hChkReveal, ctx.hChkPromptLib, hHintAfter,
-        hGrpAlerts, ctx.hChkBeeps, ctx.hChkAnnounceLevel,
-        // Page 2
-        hGrpOut, ctx.hComboFmt, ctx.hComboSr, ctx.hLblBit, ctx.hComboBit, ctx.hChkSep,
-        hGrpVol, ctx.hSliderMicVol, ctx.hLblMicVolVal, ctx.hSliderSysVol, ctx.hLblSysVolVal,
-        hGrpVoice, ctx.hChkDenoise, ctx.hSliderDenoise, ctx.hLblDenoiseVal, ctx.hEditBoost, hHintLevels, ctx.hChkSilence, ctx.hChkNormalize,
-        // Page 3
-        hGrpPlay, ctx.hComboRate, ctx.hChkConfirmDel, hGrpKeyFlow, hHintKeyFlow,
-        // Page 4
-        hGrpHk, ctx.hEditHkRec, hBtnSetRec, hBtnClrRec, ctx.hEditHkPause, hBtnSetPause, hBtnClrPause, hHintHk,
-        // Page 5
-        hGrpApps, ctx.hLblAppsStatus, hLblAppsList, ctx.hBtnRefreshApps, ctx.hListApps,
-        hGrpDelay, hLblMicDelay, ctx.hEditMicDelay, ctx.hHintMicDelay,
-        // Dialog buttons
-        hBtnCancel, hBtnSave
+    // Apply DPI-scaled Segoe UI font to EVERY child control across the dialog and all 5 pages
+    auto apply_font_to_children = [](HWND parent, HFONT font) {
+        EnumChildWindows(parent, [](HWND child, LPARAM lp) -> BOOL {
+            SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(lp), TRUE);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(font));
     };
-
-    for (HWND c : allControls) {
-        SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
+    apply_font_to_children(hDlg, ctx.hBodyFont);
+    for (HWND hKey : boldKeyLabels) {
+        SendMessageW(hKey, WM_SETFONT, reinterpret_cast<WPARAM>(ctx.hBoldFont), TRUE);
     }
+
+    // Always show keyboard focus rectangles and mnemonic underlines
+    SendMessageW(hDlg, WM_UPDATEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0);
 
     bool isMp3 = (settings.format == L"MP3" || settings.format == L"AAC" || settings.format.empty());
     ShowWindow(ctx.hLblBit, isMp3 ? SW_SHOW : SW_HIDE);
@@ -1646,7 +1898,6 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
         return ctrls;
     };
 
-    int startTab = std::clamp(initialTab, 0, SettingsDialog::kTabCaptureApps);
     HWND hPrevFocus = GetFocus();
     EnableWindow(parentHwnd, FALSE);
     ShowWindow(hDlg, SW_SHOW);
@@ -1836,9 +2087,13 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     DestroyWindow(hDlg);
     if (ctx.hTitleFont) DeleteObject(ctx.hTitleFont);
     if (ctx.hSubFont) DeleteObject(ctx.hSubFont);
+    if (ctx.hSectionFont) DeleteObject(ctx.hSectionFont);
+    if (ctx.hBodyFont) DeleteObject(ctx.hBodyFont);
+    if (ctx.hBoldFont) DeleteObject(ctx.hBoldFont);
     if (ctx.hPageBrush) DeleteObject(ctx.hPageBrush);
     if (ctx.hDlgBrush) DeleteObject(ctx.hDlgBrush);
-    DeleteObject(hFont);
+    if (ctx.hHeaderBrush) DeleteObject(ctx.hHeaderBrush);
+    if (ctx.hBorderPen) DeleteObject(ctx.hBorderPen);
     return ctx.saved;
 }
 

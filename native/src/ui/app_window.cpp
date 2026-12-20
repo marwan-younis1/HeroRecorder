@@ -1156,7 +1156,7 @@ void AppWindow::update_layout() {
     // Right column (Mic Vol, Sys Vol, Strength) aligned on one shared grid:
     // label x=416 (w=64), slider x=486 (w=248), value x=740 (w=84, right edge=824).
     place(hLblMode_,         36,  108, 68,  20);
-    place(hComboMode_,       110, 104, 714, 200);
+    place(hComboMode_,       110, 104, 290, 200);
 
     place(hLblMic_,          36,  140, 68,  20);
     place(hComboMic_,        110, 136, 290, 200);
