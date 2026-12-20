@@ -48,18 +48,52 @@ constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_USER + 105;
 constexpr UINT WM_APP_UPDATE_DOWNLOAD_PROGRESS = WM_USER + 106;
 constexpr UINT WM_APP_UPDATE_DOWNLOAD_DONE = WM_USER + 107;
 
-// Dark Modern Color Palette
-constexpr COLORREF kColorBg = RGB(11, 18, 30);            // #0B121E Deep background
-constexpr COLORREF kColorCard = RGB(15, 23, 42);          // #0F172A Card background
-constexpr COLORREF kColorBorder = RGB(51, 65, 85);        // #334155 Subtle border
-constexpr COLORREF kColorText = RGB(226, 232, 240);       // #E2E8F0 Main text
-constexpr COLORREF kColorMuted = RGB(148, 163, 184);      // #94A3B8 Secondary label
-constexpr COLORREF kColorCyan = RGB(56, 189, 248);        // #38BDF8 Cyan status
-constexpr COLORREF kColorBtnBlue = RGB(59, 130, 246);     // #3B82F6 Preview blue
-constexpr COLORREF kColorBtnRed = RGB(239, 68, 68);       // #EF4444 Record red
-constexpr COLORREF kColorBtnAmber = RGB(245, 158, 11);    // #F59E0B Pause amber
-constexpr COLORREF kColorBtnSlate = RGB(30, 41, 59);      // #1E293B Default button
-constexpr COLORREF kColorBtnSlateBorder = RGB(51, 65, 85);// #334155 Button border
+// Dark Modern Color Palette (high-contrast, WCAG AA+ compliant)
+constexpr COLORREF kColorBg             = RGB(11, 18, 30);    // #0B121E Deep window canvas
+constexpr COLORREF kColorHeader         = RGB(17, 28, 49);    // #111C31 Title header bar
+constexpr COLORREF kColorCard           = RGB(15, 23, 42);    // #0F172A Grouped card surface
+constexpr COLORREF kColorWell           = RGB(9, 16, 29);     // #09101D Inset well / list surface
+constexpr COLORREF kColorRowAlt         = RGB(16, 26, 45);    // #101A2D Subtle alternating list row
+constexpr COLORREF kColorBorder         = RGB(38, 53, 79);    // #26354F Crisp card border
+constexpr COLORREF kColorDivider        = RGB(30, 41, 59);    // #1E293B Subtle internal divider
+constexpr COLORREF kColorText           = RGB(241, 245, 249); // #F1F5F9 Primary text
+constexpr COLORREF kColorMuted          = RGB(148, 163, 184); // #94A3B8 Secondary label
+constexpr COLORREF kColorCyan           = RGB(56, 189, 248);  // #38BDF8 Ready / focus accent
+constexpr COLORREF kColorBtnBlue        = RGB(37, 99, 235);   // #2563EB Active preview / play blue
+constexpr COLORREF kColorBtnRed         = RGB(220, 38, 38);   // #DC2626 Primary record red
+constexpr COLORREF kColorBtnRedActive   = RGB(185, 28, 28);   // #B91C1C Active stop red
+constexpr COLORREF kColorBtnAmber       = RGB(180, 83, 9);    // #B45309 Secondary pause amber
+constexpr COLORREF kColorBtnSlate       = RGB(30, 41, 59);    // #1E293B Secondary button fill
+constexpr COLORREF kColorBtnSlateBorder = RGB(71, 85, 105);   // #475569 Secondary button border
+
+UINT query_window_dpi(HWND hWnd) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32 && hWnd) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
+        if (fn) {
+            UINT d = fn(hWnd);
+            if (d >= 72) return d;
+        }
+    }
+    HDC hdc = GetDC(hWnd);
+    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
+    if (hdc) ReleaseDC(hWnd, hdc);
+    return (d >= 72) ? d : 96;
+}
+
+void adjust_rect_for_dpi(RECT* rc, DWORD style, BOOL hasMenu, DWORD exStyle, UINT dpi) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto fn = reinterpret_cast<AdjustWindowRectExForDpiFn>(
+            GetProcAddress(hUser32, "AdjustWindowRectExForDpi"));
+        if (fn && fn(rc, style, hasMenu, exStyle, dpi)) {
+            return;
+        }
+    }
+    AdjustWindowRectEx(rc, style, hasMenu, exStyle);
+}
 
 constexpr int IDC_BTN_PREVIEW    = 2003;
 constexpr int IDC_BTN_RECORD     = 2004;
@@ -169,14 +203,53 @@ AppWindow::~AppWindow() {
 
     if (hPenBorder_) DeleteObject(hPenBorder_);
     if (hFontMain_) DeleteObject(hFontMain_);
+    if (hFontSection_) DeleteObject(hFontSection_);
     if (hFontLarge_) DeleteObject(hFontLarge_);
     if (hFontStatus_) DeleteObject(hFontStatus_);
     if (hFontHeader_) DeleteObject(hFontHeader_);
     if (hFontSubtitle_) DeleteObject(hFontSubtitle_);
     if (hBrushBg_) DeleteObject(hBrushBg_);
+    if (hBrushHeader_) DeleteObject(hBrushHeader_);
     if (hBrushCard_) DeleteObject(hBrushCard_);
+    if (hBrushWell_) DeleteObject(hBrushWell_);
     if (hBrushBorder_) DeleteObject(hBrushBorder_);
     if (hBrushMeterBg_) DeleteObject(hBrushMeterBg_);
+}
+
+void AppWindow::create_fonts() {
+    auto replace_font = [](HFONT& slot, HFONT next) {
+        if (slot) DeleteObject(slot);
+        slot = next;
+    };
+    const int d = static_cast<int>(dpi_);
+    replace_font(hFontMain_, CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+    replace_font(hFontSection_, CreateFontW(-MulDiv(8, d, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+    replace_font(hFontLarge_, CreateFontW(-MulDiv(34, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas"));
+    replace_font(hFontStatus_, CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+    replace_font(hFontHeader_, CreateFontW(-MulDiv(16, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+    replace_font(hFontSubtitle_, CreateFontW(-MulDiv(9, d, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
+}
+
+void AppWindow::apply_fonts() {
+    HWND allStandard[] = {
+        hLblMode_, hComboMode_, hLblMic_, hComboMic_, hLblMicVolStatic_, hLblMicVol_,
+        hLblSys_, hComboSys_, hLblSysVolStatic_, hLblSysVol_,
+        hLblCapture_, hComboCapture_, hListCaptureApps_,
+        hLblDenoiseStatic_, hChkDenoise_, hLblDenoiseStrengthStatic_, hLblDenoise_,
+        hLblVuLevel_, hListRecordings_, hLblSeek_, hLblSeekTime_, hLblVol_
+    };
+    for (HWND c : allStandard) {
+        if (c) SendMessageW(c, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    }
+    if (hLblLibraryHeader_) SendMessageW(hLblLibraryHeader_, WM_SETFONT, (WPARAM)hFontSection_, TRUE);
+    if (hLblTimer_) SendMessageW(hLblTimer_, WM_SETFONT, (WPARAM)hFontLarge_, TRUE);
+    if (hLblStatus_) SendMessageW(hLblStatus_, WM_SETFONT, (WPARAM)hFontStatus_, TRUE);
 }
 
 bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
@@ -204,37 +277,34 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     RegisterClassExW(&wcex);
 
     hBrushBg_ = CreateSolidBrush(kColorBg);
+    hBrushHeader_ = CreateSolidBrush(kColorHeader);
     hBrushCard_ = CreateSolidBrush(kColorCard);
+    hBrushWell_ = CreateSolidBrush(kColorWell);
     hBrushBorder_ = CreateSolidBrush(kColorBorder);
-    hBrushMeterBg_ = CreateSolidBrush(RGB(15, 23, 42));
+    hBrushMeterBg_ = CreateSolidBrush(kColorWell);
     hPenBorder_ = CreatePen(PS_SOLID, 1, kColorBorder);
 
-    hFontMain_ = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH, L"Segoe UI");
+    dpi_ = query_window_dpi(nullptr);
+    create_fonts();
 
-    hFontLarge_ = CreateFontW(54, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH, L"Consolas");
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD exStyle = WS_EX_CONTROLPARENT;
+    RECT initRc{ 0, 0, s(860), s(572) };
+    adjust_rect_for_dpi(&initRc, style, TRUE, exStyle, dpi_);
 
-    hFontStatus_ = CreateFontW(16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH, L"Segoe UI");
-
-    hFontHeader_ = CreateFontW(28, 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH, L"Segoe UI");
-
-    hFontSubtitle_ = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH, L"Segoe UI");
-
-    hWnd_ = CreateWindowExW(WS_EX_CONTROLPARENT, kWindowClassName, L"HeroRecorder",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                            CW_USEDEFAULT, CW_USEDEFAULT, 980, 565,
+    hWnd_ = CreateWindowExW(exStyle, kWindowClassName, L"HeroRecorder",
+                            style,
+                            CW_USEDEFAULT, CW_USEDEFAULT,
+                            initRc.right - initRc.left, initRc.bottom - initRc.top,
                             nullptr, nullptr, hInstance, this);
 
     if (!hWnd_) return false;
+
+    UINT actualDpi = query_window_dpi(hWnd_);
+    if (actualDpi != dpi_) {
+        dpi_ = actualDpi;
+        create_fonts();
+    }
 
     // Create Menu Bar (File and Help)
     hMenuBar_ = CreateMenu();
@@ -259,9 +329,13 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     DwmSetWindowAttribute(hWnd_, 20, &darkTitle, sizeof(darkTitle));
 
     create_controls();
+    apply_fonts();
     refresh_devices();
     sync_ui_from_settings();
+    update_layout();
     register_hotkeys();
+    // Always display keyboard focus rectangles and mnemonic underlines.
+    SendMessageW(hWnd_, WM_UPDATEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0);
 
     if (updaterState_) {
         std::lock_guard<std::mutex> lock(updaterState_->mtx);
@@ -742,30 +816,29 @@ static LRESULT CALLBACK ListBoxSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 
 void AppWindow::create_controls() {
     // -------------------------------------------------------------
-    // Audio Sources and Levels GroupBox Controls
+    // Card 1: Audio Sources & Levels
     // -------------------------------------------------------------
-    // Mode Selection
-    CreateWindowExW(0, L"STATIC", L"&Mode:", WS_CHILD | WS_VISIBLE,
-                    35, 140, 55, 22, hWnd_, nullptr, hInstance_, nullptr);
+    hLblMode_ = CreateWindowExW(0, L"STATIC", L"&Mode:", WS_CHILD | WS_VISIBLE,
+                                0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hComboMode_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                  95, 136, 830, 180, hWnd_, (HMENU)IDC_COMBO_MODE, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_MODE, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hComboMode_, L"Recording mode");
     SendMessageW(hComboMode_, CB_ADDSTRING, 0, (LPARAM)L"Mic + System Audio");
     SendMessageW(hComboMode_, CB_ADDSTRING, 0, (LPARAM)L"Mic Only");
     SendMessageW(hComboMode_, CB_ADDSTRING, 0, (LPARAM)L"System Audio Only");
 
     // Microphone Row
-    CreateWindowExW(0, L"STATIC", L"M&ic:", WS_CHILD | WS_VISIBLE,
-                    35, 175, 55, 22, hWnd_, nullptr, hInstance_, nullptr);
+    hLblMic_ = CreateWindowExW(0, L"STATIC", L"M&ic:", WS_CHILD | WS_VISIBLE,
+                               0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hComboMic_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                 95, 171, 305, 180, hWnd_, (HMENU)IDC_COMBO_MIC, hInstance_, nullptr);
+                                 0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_MIC, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hComboMic_, L"Microphone device");
 
-    CreateWindowExW(0, L"STATIC", L"Mic &Vol:", WS_CHILD | WS_VISIBLE,
-                    406, 175, 56, 22, hWnd_, nullptr, hInstance_, nullptr);
+    hLblMicVolStatic_ = CreateWindowExW(0, L"STATIC", L"Mic &Vol:", WS_CHILD | WS_VISIBLE,
+                                        0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hSliderMicVol_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
-                                     465, 172, 345, 24, hWnd_, (HMENU)IDC_SLIDER_MIC_VOL, hInstance_, nullptr);
+                                     0, 0, 10, 10, hWnd_, (HMENU)IDC_SLIDER_MIC_VOL, hInstance_, nullptr);
     SendMessageW(hSliderMicVol_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
     SendMessageW(hSliderMicVol_, TBM_SETTICFREQ, 10, 0);
     SendMessageW(hSliderMicVol_, TBM_SETLINESIZE, 0, 1);
@@ -777,20 +850,20 @@ void AppWindow::create_controls() {
     AccessibilityManager::instance().set_accessible_value(hSliderMicVol_, format_acc_percent_value(settings_.micVolume));
 
     hLblMicVol_ = CreateWindowExW(0, L"STATIC", format_volume_label(settings_.micVolume).c_str(), WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                  815, 174, 110, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     // System Row
-    CreateWindowExW(0, L"STATIC", L"&System:", WS_CHILD | WS_VISIBLE,
-                    35, 210, 55, 22, hWnd_, nullptr, hInstance_, nullptr);
+    hLblSys_ = CreateWindowExW(0, L"STATIC", L"&System:", WS_CHILD | WS_VISIBLE,
+                               0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hComboSys_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                 95, 206, 305, 180, hWnd_, (HMENU)IDC_COMBO_SYS, hInstance_, nullptr);
+                                 0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_SYS, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hComboSys_, L"System audio device");
 
-    CreateWindowExW(0, L"STATIC", L"S&ys Vol:", WS_CHILD | WS_VISIBLE,
-                    406, 210, 56, 22, hWnd_, nullptr, hInstance_, nullptr);
+    hLblSysVolStatic_ = CreateWindowExW(0, L"STATIC", L"S&ys Vol:", WS_CHILD | WS_VISIBLE,
+                                        0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hSliderSysVol_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
-                                     465, 207, 345, 24, hWnd_, (HMENU)IDC_SLIDER_SYS_VOL, hInstance_, nullptr);
+                                     0, 0, 10, 10, hWnd_, (HMENU)IDC_SLIDER_SYS_VOL, hInstance_, nullptr);
     SendMessageW(hSliderSysVol_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
     SendMessageW(hSliderSysVol_, TBM_SETTICFREQ, 10, 0);
     SendMessageW(hSliderSysVol_, TBM_SETLINESIZE, 0, 1);
@@ -802,33 +875,40 @@ void AppWindow::create_controls() {
     AccessibilityManager::instance().set_accessible_value(hSliderSysVol_, format_acc_percent_value(settings_.systemVolume));
 
     hLblSysVol_ = CreateWindowExW(0, L"STATIC", format_volume_label(settings_.systemVolume).c_str(), WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                  815, 209, 110, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
-    // Refresh Devices + Capture Scope Row
-    hBtnRefreshDev_ = CreateWindowExW(0, L"BUTTON", L"&Refresh Devices", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                      95, 240, 150, 28, hWnd_, (HMENU)IDC_BTN_REFRESH_DEV, hInstance_, nullptr);
-    AccessibilityManager::instance().set_accessible_name(hBtnRefreshDev_, L"Refresh Devices");
-
+    // Capture Scope + Refresh Devices Row (tab order: Capture -> Specific apps list -> Refresh)
     hLblCapture_ = CreateWindowExW(0, L"STATIC", L"&Capture:", WS_CHILD | WS_VISIBLE,
-                                   260, 244, 66, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hComboCapture_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                     330, 240, 220, 120, hWnd_, (HMENU)IDC_COMBO_CAPTURE, hInstance_, nullptr);
+                                     0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_CAPTURE, hInstance_, nullptr);
     SendMessageW(hComboCapture_, CB_ADDSTRING, 0, (LPARAM)L"All system audio");
     SendMessageW(hComboCapture_, CB_ADDSTRING, 0, (LPARAM)L"Specific apps");
     SendMessageW(hComboCapture_, CB_SETCURSEL, (settings_.captureScope == L"apps") ? 1 : 0, 0);
     AccessibilityManager::instance().set_accessible_name(hComboCapture_, L"Capture");
 
     hListCaptureApps_ = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                        WS_CHILD | WS_TABSTOP |
-                                        LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
-                                        95, 274, 830, 96, hWnd_,
+                                        WS_CHILD | WS_VSCROLL | WS_TABSTOP |
+                                        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                        0, 0, 10, 10, hWnd_,
                                         (HMENU)IDC_LIST_CAPTURE_APPS_MAIN, hInstance_, nullptr);
-    ListView_SetExtendedListViewStyle(hListCaptureApps_, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    ListView_SetExtendedListViewStyle(
+        hListCaptureApps_, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(hListCaptureApps_, kColorWell);
+    ListView_SetTextBkColor(hListCaptureApps_, kColorWell);
+    ListView_SetTextColor(hListCaptureApps_, kColorText);
     {
         LVCOLUMNW lvc{};
-        lvc.mask = LVCF_WIDTH;
-        lvc.cx = 800;
+        lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        lvc.iSubItem = 0;
+        lvc.pszText = const_cast<wchar_t*>(L"Application");
+        lvc.cx = s(494);
         ListView_InsertColumn(hListCaptureApps_, 0, &lvc);
+
+        lvc.iSubItem = 1;
+        lvc.pszText = const_cast<wchar_t*>(L"Process");
+        lvc.cx = s(190);
+        ListView_InsertColumn(hListCaptureApps_, 1, &lvc);
     }
     if (is_process_loopback_runtime_supported()) {
         AccessibilityManager::instance().set_accessible_name(hListCaptureApps_, L"Specific apps");
@@ -837,19 +917,25 @@ void AppWindow::create_controls() {
             hListCaptureApps_, L"Specific apps list, unavailable on this Windows version");
     }
 
-    // Denoise Row
+    hBtnRefreshDev_ = CreateWindowExW(0, L"BUTTON", L"&Refresh Devices", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_REFRESH_DEV, hInstance_, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnRefreshDev_, L"Refresh Devices");
+
+    // -------------------------------------------------------------
+    // Card 2: Voice Processing (Denoise)
+    // -------------------------------------------------------------
     hLblDenoiseStatic_ = CreateWindowExW(0, L"STATIC", L"Denoise:", WS_CHILD | WS_VISIBLE,
-                    35, 276, 55, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                         0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hChkDenoise_ = CreateWindowExW(0, L"BUTTON", L"AI &Denoise", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                   95, 275, 110, 24, hWnd_, (HMENU)IDC_CHK_DENOISE, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, (HMENU)IDC_CHK_DENOISE, hInstance_, nullptr);
     SendMessageW(hChkDenoise_, BM_SETCHECK, settings_.enableDenoise ? BST_CHECKED : BST_UNCHECKED, 0);
     update_denoise_availability_ui();
 
     hLblDenoiseStrengthStatic_ = CreateWindowExW(0, L"STATIC", L"Stren&gth:", WS_CHILD | WS_VISIBLE,
-                    210, 277, 65, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                                 0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     hSliderDenoise_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                      278, 275, 532, 24, hWnd_, (HMENU)IDC_SLIDER_DENOISE, hInstance_, nullptr);
+                                      0, 0, 10, 10, hWnd_, (HMENU)IDC_SLIDER_DENOISE, hInstance_, nullptr);
     SendMessageW(hSliderDenoise_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageW(hSliderDenoise_, TBM_SETLINESIZE, 0, 1);
     SendMessageW(hSliderDenoise_, TBM_SETPAGESIZE, 0, 10);
@@ -860,20 +946,20 @@ void AppWindow::create_controls() {
     AccessibilityManager::instance().set_accessible_value(hSliderDenoise_, format_acc_percent_value(settings_.denoiseStrength));
 
     hLblDenoise_ = CreateWindowExW(0, L"STATIC", L"100%", WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                   815, 276, 110, 22, hWnd_, nullptr, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     // -------------------------------------------------------------
-    // Center Status Display (Big Timer & Status)
+    // Card 3: Session Status & Timer Well
     // -------------------------------------------------------------
     hLblTimer_ = CreateWindowExW(0, L"STATIC", L"00:00:00", WS_CHILD | WS_VISIBLE | SS_CENTER,
-                                 20, 318, 920, 58, hWnd_, nullptr, hInstance_, nullptr);
+                                 0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hLblStatus_ = CreateWindowExW(0, L"EDIT", L"READY", WS_CHILD | WS_VISIBLE | ES_CENTER | ES_READONLY | WS_TABSTOP,
-                                  20, 382, 920, 26, hWnd_, nullptr, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hLblStatus_, L"Status");
 
     hLblVuLevel_ = CreateWindowExW(0, L"STATIC", L"Level: Idle", WS_CHILD | WS_VISIBLE | SS_CENTER,
-                                   20, 412, 920, 20, hWnd_, nullptr, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hLblVuLevel_, L"Level: Idle");
     AccessibilityManager::instance().set_live_region(hLblVuLevel_, settings_.announceLevelContinuously ? 1 : 0);
 
@@ -882,46 +968,46 @@ void AppWindow::create_controls() {
     AccessibilityManager::instance().set_live_region_hwnd(hLiveRegion_);
 
     // -------------------------------------------------------------
-    // Bottom Action Buttons: Preview (160px) and Start / Stop (750px)
+    // Bottom Action Bar: Preview (secondary), Start/Stop (primary), Pause (secondary)
     // -------------------------------------------------------------
     hBtnPreview_ = CreateWindowExW(0, L"BUTTON", L"&Preview", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   20, 458, 160, 44, hWnd_, (HMENU)IDC_BTN_PREVIEW, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_PREVIEW, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnPreview_, L"Preview");
 
     hBtnRecord_ = CreateWindowExW(0, L"BUTTON", L"S&tart", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                  190, 458, 750, 44, hWnd_, (HMENU)IDC_BTN_RECORD, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_RECORD, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnRecord_, L"Start");
 
     hBtnPause_ = CreateWindowExW(0, L"BUTTON", L"Pa&use", WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
-                                 800, 458, 140, 44, hWnd_, (HMENU)IDC_BTN_PAUSE, hInstance_, nullptr);
+                                 0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_PAUSE, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnPause_, L"Pause");
 
     // -------------------------------------------------------------
-    // Library Panel Controls (Hidden until Library is opened)
+    // Library Side Panel (Hidden until Library is opened)
     // -------------------------------------------------------------
     hLblLibraryHeader_ = CreateWindowExW(0, L"STATIC", L"REC&ORDINGS", WS_CHILD,
-                                         970, 20, 380, 25, hWnd_, nullptr, hInstance_, nullptr);
+                                         0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hListRecordings_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                        WS_CHILD | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
-                                       970, 50, 380, 218, hWnd_, (HMENU)IDC_LIST_RECS, hInstance_, nullptr);
+                                       0, 0, 10, 10, hWnd_, (HMENU)IDC_LIST_RECS, hInstance_, nullptr);
     SetWindowSubclass(hListRecordings_, ListBoxSubclassProc, 2, reinterpret_cast<DWORD_PTR>(this));
     AccessibilityManager::instance().set_accessible_name(hListRecordings_, L"Recordings list");
 
     hBtnPlay_ = CreateWindowExW(0, L"BUTTON", L"Pl&ay", WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
-                                970, 278, 380, 40, hWnd_, (HMENU)IDC_BTN_PLAY, hInstance_, nullptr);
+                                0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_PLAY, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnPlay_, L"Play");
 
     hBtnStopAudio_ = CreateWindowExW(0, L"BUTTON", L"Stop Play&back", WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
-                                     1165, 278, 185, 40, hWnd_, (HMENU)IDC_BTN_STOP_AUDIO, hInstance_, nullptr);
+                                     0, 0, 10, 10, hWnd_, (HMENU)IDC_BTN_STOP_AUDIO, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hBtnStopAudio_, L"Stop playback");
 
     hLblSeek_ = CreateWindowExW(0, L"STATIC", L"See&k:", WS_CHILD,
-                                970, 328, 45, 20, hWnd_, nullptr, hInstance_, nullptr);
+                                0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hSliderSeek_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                    WS_CHILD | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                   1018, 326, 332, 24, hWnd_, (HMENU)IDC_SLIDER_SEEK, hInstance_, nullptr);
+                                   0, 0, 10, 10, hWnd_, (HMENU)IDC_SLIDER_SEEK, hInstance_, nullptr);
     SendMessageW(hSliderSeek_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageW(hSliderSeek_, TBM_SETLINESIZE, 0, 1000);
     SendMessageW(hSliderSeek_, TBM_SETPAGESIZE, 0, 5000);
@@ -932,14 +1018,14 @@ void AppWindow::create_controls() {
 
     hLblSeekTime_ = CreateWindowExW(0, L"STATIC", L"00:00 / 00:00",
                                     WS_CHILD | SS_RIGHT,
-                                    970, 354, 380, 20, hWnd_, nullptr, hInstance_, nullptr);
+                                    0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hLblVol_ = CreateWindowExW(0, L"STATIC", L"Volum&e: 70%", WS_CHILD,
-                               970, 388, 380, 20, hWnd_, nullptr, hInstance_, nullptr);
+                               0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hSliderVol_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                                   WS_CHILD | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                  970, 412, 380, 24, hWnd_, (HMENU)IDC_SLIDER_VOL, hInstance_, nullptr);
+                                  0, 0, 10, 10, hWnd_, (HMENU)IDC_SLIDER_VOL, hInstance_, nullptr);
     SendMessageW(hSliderVol_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageW(hSliderVol_, TBM_SETLINESIZE, 0, 1);
     SendMessageW(hSliderVol_, TBM_SETPAGESIZE, 0, 10);
@@ -949,16 +1035,7 @@ void AppWindow::create_controls() {
     AccessibilityManager::instance().set_accessible_role(hSliderVol_, ROLE_SYSTEM_SLIDER);
     AccessibilityManager::instance().set_accessible_value(hSliderVol_, format_acc_percent_value(settings_.libraryVolume));
 
-    // Apply Fonts
-    HWND allStandard[] = { hComboMode_, hComboMic_, hComboSys_, hLblCapture_, hComboCapture_,
-                           hListCaptureApps_, hLblDenoiseStatic_, hLblDenoiseStrengthStatic_,
-                           hChkDenoise_, hLblMicVol_, hLblSysVol_, hLblDenoise_, hLblVuLevel_,
-                           hListRecordings_, hLblVol_, hLblSeekTime_ };
-    for (HWND c : allStandard) {
-        SendMessageW(c, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
-    }
-    SendMessageW(hLblTimer_, WM_SETFONT, (WPARAM)hFontLarge_, TRUE);
-    SendMessageW(hLblStatus_, WM_SETFONT, (WPARAM)hFontStatus_, TRUE);
+    apply_fonts();
 }
 
 void AppWindow::refresh_devices() {
@@ -1026,6 +1103,10 @@ void AppWindow::refresh_capture_apps_list() {
         lvi.iItem = static_cast<int>(i);
         lvi.pszText = row.label.data();
         ListView_InsertItem(hListCaptureApps_, &lvi);
+        std::wstring procCol = !row.exeName.empty()
+            ? row.exeName
+            : (row.processId != 0 ? (L"PID " + std::to_wstring(row.processId)) : L"");
+        ListView_SetItemText(hListCaptureApps_, static_cast<int>(i), 1, procCol.data());
         ListView_SetCheckState(hListCaptureApps_, static_cast<int>(i), row.checked ? TRUE : FALSE);
     }
 
@@ -1035,36 +1116,100 @@ void AppWindow::refresh_capture_apps_list() {
     populatingCaptureApps_ = false;
 }
 
-void AppWindow::update_capture_apps_layout() {
-    if (!hWnd_ || !hListCaptureApps_) return;
+void AppWindow::update_layout() {
+    if (!hWnd_) return;
+
     const bool showList = (settings_.captureScope == L"apps");
     isCaptureAppsExpanded_ = showList;
-    ShowWindow(hListCaptureApps_, showList ? SW_SHOW : SW_HIDE);
-
-    const int dy = showList ? 104 : 0;
-    if (hLblDenoiseStatic_)         SetWindowPos(hLblDenoiseStatic_, nullptr, 35, 276 + dy, 55, 22, SWP_NOZORDER);
-    if (hChkDenoise_)               SetWindowPos(hChkDenoise_, nullptr, 95, 275 + dy, 110, 24, SWP_NOZORDER);
-    if (hLblDenoiseStrengthStatic_) SetWindowPos(hLblDenoiseStrengthStatic_, nullptr, 210, 277 + dy, 65, 22, SWP_NOZORDER);
-    if (hSliderDenoise_)            SetWindowPos(hSliderDenoise_, nullptr, 278, 275 + dy, 532, 24, SWP_NOZORDER);
-    if (hLblDenoise_)               SetWindowPos(hLblDenoise_, nullptr, 815, 276 + dy, 110, 22, SWP_NOZORDER);
-    if (hLblTimer_)                 SetWindowPos(hLblTimer_, nullptr, 20, 318 + dy, 920, 58, SWP_NOZORDER);
-    if (hLblStatus_)                SetWindowPos(hLblStatus_, nullptr, 20, 382 + dy, 920, 26, SWP_NOZORDER);
-    if (hLblVuLevel_)               SetWindowPos(hLblVuLevel_, nullptr, 20, 412 + dy, 920, 20, SWP_NOZORDER);
-    if (hBtnPreview_)               SetWindowPos(hBtnPreview_, nullptr, 20, 458 + dy, 160, 44, SWP_NOZORDER);
-    if (hBtnRecord_) {
-        bool recActive = pipeline_.is_recording() || pipeline_.is_paused();
-        SetWindowPos(hBtnRecord_, nullptr, 190, 458 + dy, recActive ? 600 : 750, 44, SWP_NOZORDER);
+    if (hListCaptureApps_) {
+        ShowWindow(hListCaptureApps_, showList ? SW_SHOW : SW_HIDE);
     }
-    if (hBtnPause_)                 SetWindowPos(hBtnPause_, nullptr, 800, 458 + dy, 140, 44, SWP_NOZORDER);
 
-    RECT rc{};
-    GetWindowRect(hWnd_, &rc);
-    int curW = rc.right - rc.left;
-    int targetH = 565 + dy;
-    if ((rc.bottom - rc.top) != targetH) {
-        SetWindowPos(hWnd_, nullptr, 0, 0, curW, targetH, SWP_NOMOVE | SWP_NOZORDER);
+    const int dy = showList ? 136 : 0;
+    auto place = [this](HWND h, int x, int y, int w, int hgt) {
+        if (h) SetWindowPos(h, nullptr, s(x), s(y), s(w), s(hgt), SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+
+    // Card 1: Audio Sources & Levels (x=20..840, y=84..282+dy)
+    place(hLblMode_,         36,  134, 68,  20);
+    place(hComboMode_,       110, 130, 714, 200);
+
+    place(hLblMic_,          36,  170, 68,  20);
+    place(hComboMic_,        110, 166, 290, 200);
+    place(hLblMicVolStatic_, 416, 170, 58,  20);
+    place(hSliderMicVol_,    478, 166, 250, 26);
+    place(hLblMicVol_,       734, 170, 90,  20);
+
+    place(hLblSys_,          36,  206, 68,  20);
+    place(hComboSys_,        110, 202, 290, 200);
+    place(hLblSysVolStatic_, 416, 206, 58,  20);
+    place(hSliderSysVol_,    478, 202, 250, 26);
+    place(hLblSysVol_,       734, 206, 90,  20);
+
+    place(hLblCapture_,      36,  245, 68,  20);
+    place(hComboCapture_,    110, 241, 290, 160);
+    place(hBtnRefreshDev_,   674, 238, 150, 30);
+
+    if (hListCaptureApps_) {
+        place(hListCaptureApps_, 110, 278, 714, 124);
+        ListView_SetColumnWidth(hListCaptureApps_, 0, s(494));
+        ListView_SetColumnWidth(hListCaptureApps_, 1, s(190));
+    }
+
+    // Card 2: Voice Processing (x=20..840, y=296+dy..370+dy)
+    place(hLblDenoiseStatic_,         36,  334 + dy, 68,  20);
+    place(hChkDenoise_,               110, 332 + dy, 144, 24);
+    place(hLblDenoiseStrengthStatic_, 264, 334 + dy, 64,  20);
+    place(hSliderDenoise_,            332, 330 + dy, 396, 26);
+    place(hLblDenoise_,               734, 334 + dy, 90,  20);
+
+    // Card 3: Session Status & Timer Well (x=20..840, y=384+dy..496+dy)
+    place(hLblTimer_,   36, 394 + dy, 788, 50);
+    place(hLblStatus_,  36, 446 + dy, 788, 22);
+    place(hLblVuLevel_, 36, 470 + dy, 788, 18);
+
+    // Bottom Action Bar (y=512+dy, h=44)
+    const bool recActive = pipeline_.is_recording() || pipeline_.is_paused();
+    place(hBtnPreview_, 20,  512 + dy, 156, 44);
+    place(hBtnRecord_,  188, 512 + dy, recActive ? 488 : 652, 44);
+    place(hBtnPause_,   688, 512 + dy, 152, 44);
+
+    // Library Side Panel (x=856..1240, y=84..556+dy)
+    place(hLblLibraryHeader_, 872, 96,       352, 20);
+    place(hListRecordings_,   872, 124,      352, 212 + dy);
+    if (isPlaybackUiVisible_) {
+        place(hBtnPlay_,      872,  348 + dy, 170, 36);
+        place(hBtnStopAudio_, 1054, 348 + dy, 170, 36);
+    } else {
+        place(hBtnPlay_,      872,  348 + dy, 352, 36);
+        place(hBtnStopAudio_, 1054, 348 + dy, 170, 36);
+    }
+    place(hLblSeek_,     872, 398 + dy, 44,  20);
+    place(hSliderSeek_,  920, 394 + dy, 304, 26);
+    place(hLblSeekTime_, 872, 422 + dy, 352, 18);
+    place(hLblVol_,      872, 452 + dy, 352, 20);
+    place(hSliderVol_,   872, 476 + dy, 352, 26);
+
+    // Size outer window accurately for current DPI + menu bar
+    const int clientW = isLibraryOpen_ ? 1260 : 860;
+    const int clientH = 572 + dy;
+    RECT targetRc{ 0, 0, s(clientW), s(clientH) };
+    DWORD style = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_STYLE));
+    DWORD exStyle = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_EXSTYLE));
+    adjust_rect_for_dpi(&targetRc, style, TRUE, exStyle, dpi_);
+
+    RECT curRc{};
+    GetWindowRect(hWnd_, &curRc);
+    int targetW = targetRc.right - targetRc.left;
+    int targetH = targetRc.bottom - targetRc.top;
+    if ((curRc.right - curRc.left) != targetW || (curRc.bottom - curRc.top) != targetH) {
+        SetWindowPos(hWnd_, nullptr, 0, 0, targetW, targetH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     InvalidateRect(hWnd_, nullptr, TRUE);
+}
+
+void AppWindow::update_capture_apps_layout() {
+    update_layout();
 }
 
 void AppWindow::on_capture_scope_changed() {
@@ -1328,9 +1473,7 @@ void AppWindow::start_recording_now() {
         set_button_label(hBtnRecord_, L"S&top");
         ShowWindow(hBtnPause_, SW_SHOW);
         set_button_label(hBtnPause_, L"Pa&use");
-        int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
-        SetWindowPos(hBtnRecord_, nullptr, 190, btnY, 600, 44, SWP_NOZORDER);
-        SetWindowPos(hBtnPause_, nullptr, 800, btnY, 140, 44, SWP_NOZORDER | SWP_SHOWWINDOW);
+        update_layout();
 
         EnableWindow(hComboMode_, FALSE);
         EnableWindow(hComboMic_, FALSE);
@@ -1362,8 +1505,7 @@ void AppWindow::start_recording_now() {
     } else {
         set_button_label(hBtnRecord_, L"S&tart");
         ShowWindow(hBtnPause_, SW_HIDE);
-        int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
-        SetWindowPos(hBtnRecord_, nullptr, 190, btnY, 750, 44, SWP_NOZORDER);
+        update_layout();
         SetFocus(hBtnRecord_);
         set_status(L"ERROR", L"Unable to start recording");
     }
@@ -1397,11 +1539,9 @@ void AppWindow::on_stop_clicked() {
         SetFocus(hWnd_);
     }
     ShowWindow(hBtnPause_, SW_HIDE);
-    int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
-    SetWindowPos(hBtnRecord_, nullptr, 190, btnY, 750, 44, SWP_NOZORDER);
     EnableWindow(hBtnRecord_, FALSE);
     set_button_label(hBtnRecord_, L"Stopping...");
-    InvalidateRect(hBtnRecord_, nullptr, TRUE);
+    update_layout();
     UpdateWindow(hWnd_);
 
     if (settings_.playBeeps) SoundManager::play_stop();
@@ -1526,11 +1666,7 @@ void AppWindow::on_settings_clicked(int initialTab) {
 
 void AppWindow::on_library_clicked() {
     isLibraryOpen_ = !isLibraryOpen_;
-    RECT rc;
-    GetWindowRect(hWnd_, &rc);
-
-    int targetWidth = isLibraryOpen_ ? 1380 : 980;
-    SetWindowPos(hWnd_, nullptr, rc.left, rc.top, targetWidth, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOMOVE);
+    update_layout();
 
     int showCmd = isLibraryOpen_ ? SW_SHOW : SW_HIDE;
     ShowWindow(hLblLibraryHeader_, showCmd);
@@ -1581,11 +1717,8 @@ void AppWindow::update_playback_ui_visibility(bool isVisible) {
 
     if (!isVisible) {
         set_button_label(hBtnPlay_, L"Pl&ay");
-        SetWindowPos(hBtnPlay_, nullptr, 970, 278, 380, 40, SWP_NOZORDER);
-    } else {
-        SetWindowPos(hBtnPlay_, nullptr, 970, 278, 185, 40, SWP_NOZORDER);
-        SetWindowPos(hBtnStopAudio_, nullptr, 1165, 278, 185, 40, SWP_NOZORDER | SWP_SHOWWINDOW);
     }
+    update_layout();
     InvalidateRect(hBtnPlay_, nullptr, TRUE);
     InvalidateRect(hBtnStopAudio_, nullptr, TRUE);
 }
@@ -2260,6 +2393,24 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_NOTIFY: {
         auto* nmhdr = reinterpret_cast<NMHDR*>(lParam);
+        if (nmhdr && nmhdr->idFrom == IDC_LIST_CAPTURE_APPS_MAIN && nmhdr->code == NM_CUSTOMDRAW) {
+            auto* lvcd = reinterpret_cast<LPNMLVCUSTOMDRAW>(lParam);
+            if (lvcd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                bool selected = (ListView_GetItemState(hListCaptureApps_, static_cast<int>(lvcd->nmcd.dwItemSpec), LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                if (selected) {
+                    lvcd->clrTextBk = kColorBtnBlue;
+                    lvcd->clrText = RGB(255, 255, 255);
+                } else {
+                    lvcd->clrTextBk = ((lvcd->nmcd.dwItemSpec % 2) == 1) ? kColorRowAlt : kColorWell;
+                    lvcd->clrText = kColorText;
+                }
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
         if (nmhdr && nmhdr->idFrom == IDC_LIST_CAPTURE_APPS_MAIN && !populatingCaptureApps_) {
             if (nmhdr->code == LVN_ITEMCHANGING) {
                 auto* pnm = reinterpret_cast<NMLISTVIEW*>(lParam);
@@ -2326,9 +2477,8 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         isStopping_ = false;
         EnableWindow(hBtnRecord_, TRUE);
         set_button_label(hBtnRecord_, L"S&tart");
-        int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
-        SetWindowPos(hBtnRecord_, nullptr, 190, btnY, 750, 44, SWP_NOZORDER);
         ShowWindow(hBtnPause_, SW_HIDE);
+        update_layout();
 
         EnableWindow(hComboMode_, TRUE);
         int modeIdx = (int)SendMessageW(hComboMode_, CB_GETCURSEL, 0, 0);
@@ -2595,40 +2745,85 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_DPICHANGED: {
+        UINT newDpi = HIWORD(wParam);
+        if (newDpi >= 72 && newDpi != dpi_) {
+            dpi_ = newDpi;
+            create_fonts();
+            apply_fonts();
+            if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hWnd, nullptr, suggested->left, suggested->top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            update_layout();
+            InvalidateRect(hWnd, nullptr, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_CTLCOLORLISTBOX: {
+        HDC hdcLb = (HDC)wParam;
+        SetBkColor(hdcLb, kColorWell);
+        SetTextColor(hdcLb, kColorText);
+        return (INT_PTR)hBrushWell_;
+    }
+
     case WM_CTLCOLORSTATIC: {
         HDC hdcStatic = (HDC)wParam;
         HWND hwndStatic = (HWND)lParam;
-        SetBkColor(hdcStatic, kColorBg);
 
         if (hwndStatic == hLblTimer_) {
+            SetBkColor(hdcStatic, kColorWell);
             SetTextColor(hdcStatic, RGB(248, 250, 252));
-            return (INT_PTR)hBrushBg_;
+            return (INT_PTR)hBrushWell_;
         }
-        if (hwndStatic == hLblStatus_ || hwndStatic == hLblVuLevel_) {
-            SetTextColor(hdcStatic, hwndStatic == hLblStatus_ ? kColorCyan : kColorMuted);
-            return (INT_PTR)hBrushBg_;
+        if (hwndStatic == hLblStatus_) {
+            SetBkColor(hdcStatic, kColorWell);
+            COLORREF statusCol = kColorCyan;
+            if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
+                statusCol = RGB(248, 113, 113);
+            } else if (currentStatusText_ == L"PAUSED" || currentStatusText_ == L"PREVIEWING" ||
+                       currentStatusText_ == L"GET READY") {
+                statusCol = RGB(251, 191, 36);
+            } else if (currentStatusText_ == L"ERROR") {
+                statusCol = RGB(251, 113, 133);
+            } else if (currentStatusText_ == L"FINALIZING..." || currentStatusText_ == L"INITIALIZING...") {
+                statusCol = kColorMuted;
+            }
+            SetTextColor(hdcStatic, statusCol);
+            return (INT_PTR)hBrushWell_;
         }
-        if (hwndStatic == hLblMicVol_ || hwndStatic == hLblSysVol_ || hwndStatic == hLblDenoise_) {
+        if (hwndStatic == hLblVuLevel_) {
+            SetBkColor(hdcStatic, kColorWell);
+            SetTextColor(hdcStatic, kColorMuted);
+            return (INT_PTR)hBrushWell_;
+        }
+        if (hwndStatic == hLblMicVol_ || hwndStatic == hLblSysVol_ || hwndStatic == hLblDenoise_ ||
+            hwndStatic == hChkDenoise_ || hwndStatic == hLblVol_ || hwndStatic == hLblSeekTime_) {
+            SetBkColor(hdcStatic, kColorCard);
             SetTextColor(hdcStatic, kColorText);
             return (INT_PTR)hBrushCard_;
         }
-        if (hwndStatic == hChkDenoise_) {
-            SetTextColor(hdcStatic, kColorText);
+        if (hwndStatic == hLblMode_ || hwndStatic == hLblMic_ || hwndStatic == hLblMicVolStatic_ ||
+            hwndStatic == hLblSys_ || hwndStatic == hLblSysVolStatic_ || hwndStatic == hLblCapture_ ||
+            hwndStatic == hLblDenoiseStatic_ || hwndStatic == hLblDenoiseStrengthStatic_ ||
+            hwndStatic == hLblLibraryHeader_ || hwndStatic == hLblSeek_ ||
+            hwndStatic == hSliderMicVol_ || hwndStatic == hSliderSysVol_ ||
+            hwndStatic == hSliderDenoise_ || hwndStatic == hSliderSeek_ || hwndStatic == hSliderVol_) {
+            SetBkColor(hdcStatic, kColorCard);
+            SetTextColor(hdcStatic, kColorMuted);
             return (INT_PTR)hBrushCard_;
-        }
-        if (hwndStatic == hLblLibraryHeader_ || hwndStatic == hLblVol_ || hwndStatic == hLblSeekTime_) {
-            SetTextColor(hdcStatic, kColorText);
-            return (INT_PTR)hBrushBg_;
         }
 
+        SetBkColor(hdcStatic, kColorBg);
         SetTextColor(hdcStatic, kColorMuted);
         return (INT_PTR)hBrushBg_;
     }
 
     case WM_CTLCOLORBTN: {
         HDC hdcBtn = (HDC)wParam;
-        SetBkColor(hdcBtn, kColorBg);
-        return (INT_PTR)hBrushBg_;
+        SetBkColor(hdcBtn, kColorCard);
+        return (INT_PTR)hBrushCard_;
     }
 
     case WM_DRAWITEM: {
@@ -2637,68 +2832,165 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         HDC hdc = lpDrawItem->hDC;
         RECT rc = lpDrawItem->rcItem;
-        bool isPressed = (lpDrawItem->itemState & ODS_SELECTED);
-        bool isDisabled = (lpDrawItem->itemState & ODS_DISABLED);
-        bool hasFocus = (lpDrawItem->itemState & ODS_FOCUS);
+        bool isPressed = (lpDrawItem->itemState & ODS_SELECTED) != 0;
+        bool isDisabled = (lpDrawItem->itemState & ODS_DISABLED) != 0;
+        bool hasFocus = (lpDrawItem->itemState & ODS_FOCUS) != 0;
 
         COLORREF bgCol = kColorBtnSlate;
         COLORREF borderCol = kColorBtnSlateBorder;
-        COLORREF textCol = RGB(248, 250, 252);
+        COLORREF textCol = kColorText;
 
-        if (lpDrawItem->CtlID == IDC_BTN_PREVIEW) {
-            bgCol = isPressed ? RGB(29, 78, 216) : kColorBtnBlue;
-            borderCol = bgCol;
-        } else if (lpDrawItem->CtlID == IDC_BTN_RECORD) {
-            bgCol = isPressed ? RGB(185, 28, 28) : kColorBtnRed;
-            borderCol = bgCol;
+        enum class BtnGlyph { None, RecordDot, StopSquare, PauseBars, PlayTri };
+        BtnGlyph glyph = BtnGlyph::None;
+        COLORREF glyphCol = RGB(255, 255, 255);
+
+        if (lpDrawItem->CtlID == IDC_BTN_RECORD) {
+            bool recActive = pipeline_.is_recording() || pipeline_.is_paused();
+            if (recActive) {
+                bgCol = isPressed ? RGB(153, 27, 27) : kColorBtnRedActive;
+                borderCol = RGB(252, 165, 165);
+                glyph = BtnGlyph::StopSquare;
+            } else {
+                bgCol = isPressed ? RGB(185, 28, 28) : kColorBtnRed;
+                borderCol = RGB(248, 113, 113);
+                glyph = isCountingDown_ ? BtnGlyph::StopSquare : BtnGlyph::RecordDot;
+            }
+            textCol = RGB(255, 255, 255);
+        } else if (lpDrawItem->CtlID == IDC_BTN_PREVIEW) {
+            if (isPreviewing_.load(std::memory_order_acquire)) {
+                bgCol = isPressed ? RGB(29, 78, 216) : kColorBtnBlue;
+                borderCol = RGB(147, 197, 253);
+                textCol = RGB(255, 255, 255);
+                glyph = BtnGlyph::StopSquare;
+            } else {
+                bgCol = isPressed ? RGB(51, 65, 85) : kColorBtnSlate;
+                borderCol = kColorBtnSlateBorder;
+                textCol = kColorText;
+            }
         } else if (lpDrawItem->CtlID == IDC_BTN_PAUSE) {
-            bgCol = isPressed ? RGB(180, 83, 9) : kColorBtnAmber;
-            borderCol = bgCol;
-        } else if (lpDrawItem->CtlID == IDC_BTN_DELETE) {
-            bgCol = isPressed ? RGB(185, 28, 28) : RGB(220, 38, 38);
-            borderCol = bgCol;
+            bool isPaused = pipeline_.is_paused();
+            bgCol = isPressed ? RGB(146, 64, 14) : (isPaused ? RGB(217, 119, 6) : kColorBtnAmber);
+            borderCol = RGB(251, 191, 36);
+            textCol = RGB(255, 251, 235);
+            glyph = isPaused ? BtnGlyph::PlayTri : BtnGlyph::PauseBars;
         } else if (lpDrawItem->CtlID == IDC_BTN_PLAY) {
             bgCol = isPressed ? RGB(29, 78, 216) : kColorBtnBlue;
-            borderCol = bgCol;
+            borderCol = RGB(96, 165, 250);
+            textCol = RGB(255, 255, 255);
+        } else if (lpDrawItem->CtlID == IDC_BTN_DELETE) {
+            bgCol = isPressed ? RGB(185, 28, 28) : kColorBtnRed;
+            borderCol = RGB(248, 113, 113);
+            textCol = RGB(255, 255, 255);
+        } else {
+            bgCol = isPressed ? RGB(51, 65, 85) : kColorBtnSlate;
+            borderCol = kColorBtnSlateBorder;
+            textCol = kColorText;
         }
 
         if (isDisabled) {
-            bgCol = RGB(51, 65, 85);
-            borderCol = RGB(71, 85, 105);
-            textCol = RGB(148, 163, 184);
+            bgCol = RGB(30, 41, 59);
+            borderCol = RGB(51, 65, 85);
+            textCol = RGB(100, 116, 139);
+            glyphCol = textCol;
         }
 
+        // Fill exterior with parent surface so rounded corners look crisp
+        bool onCardSurface = (lpDrawItem->CtlID == IDC_BTN_REFRESH_DEV ||
+                              lpDrawItem->CtlID == IDC_BTN_PLAY ||
+                              lpDrawItem->CtlID == IDC_BTN_STOP_AUDIO);
+        FillRect(hdc, &rc, onCardSurface ? hBrushCard_ : hBrushBg_);
+
+        int radius = s(8);
         HBRUSH btnBrush = CreateSolidBrush(bgCol);
         HPEN btnPen = CreatePen(PS_SOLID, 1, borderCol);
         HGDIOBJ oldBrush = SelectObject(hdc, btnBrush);
         HGDIOBJ oldPen = SelectObject(hdc, btnPen);
-
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
-
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
         SelectObject(hdc, oldBrush);
         SelectObject(hdc, oldPen);
         DeleteObject(btnBrush);
         DeleteObject(btnPen);
 
+        // Unmistakable high-contrast keyboard focus ring (always visible on focused button)
         if (hasFocus && !isDisabled) {
-            HPEN focusPen = CreatePen(PS_DOT, 1, kColorCyan);
-            HGDIOBJ prevPen = SelectObject(hdc, focusPen);
-            HGDIOBJ prevBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            RoundRect(hdc, rc.left + 2, rc.top + 2, rc.right - 2, rc.bottom - 2, 6, 6);
-            SelectObject(hdc, prevBrush);
-            SelectObject(hdc, prevPen);
+            int pad = std::max(2, s(2));
+            HPEN innerContrastPen = CreatePen(PS_SOLID, 1, kColorBg);
+            HGDIOBJ p1 = SelectObject(hdc, innerContrastPen);
+            HGDIOBJ b1 = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            RoundRect(hdc, rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad,
+                      std::max(4, radius - 2), std::max(4, radius - 2));
+            SelectObject(hdc, p1);
+            DeleteObject(innerContrastPen);
+
+            HPEN focusPen = CreatePen(PS_SOLID, std::max(2, s(2)), kColorCyan);
+            HGDIOBJ p2 = SelectObject(hdc, focusPen);
+            RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1,
+                      std::max(4, radius - 1), std::max(4, radius - 1));
+            SelectObject(hdc, b1);
+            SelectObject(hdc, p2);
             DeleteObject(focusPen);
         }
 
-        wchar_t text[128];
+        wchar_t text[128]{};
         GetWindowTextW(lpDrawItem->hwndItem, text, 128);
 
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, textCol);
-        HGDIOBJ oldFont = SelectObject(hdc, hFontStatus_);
-        DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, oldFont);
+        HGDIOBJ oldFont = SelectObject(hdc,
+            (lpDrawItem->CtlID == IDC_BTN_REFRESH_DEV) ? hFontMain_ : hFontStatus_);
 
+        RECT textRc = rc;
+        if (isPressed && !isDisabled) {
+            OffsetRect(&textRc, 0, 1);
+        }
+
+        if (glyph != BtnGlyph::None) {
+            RECT calcRc{};
+            DrawTextW(hdc, text, -1, &calcRc, DT_CALCRECT | DT_SINGLELINE);
+            int textW = calcRc.right - calcRc.left;
+            int glyphSz = s(10);
+            int gap = s(8);
+            int totalW = glyphSz + gap + textW;
+            int startX = textRc.left + ((textRc.right - textRc.left) - totalW) / 2;
+            int centerY = (textRc.top + textRc.bottom) / 2;
+
+            HBRUSH gBrush = CreateSolidBrush(glyphCol);
+            HPEN gPen = CreatePen(PS_SOLID, 1, glyphCol);
+            HGDIOBJ ob = SelectObject(hdc, gBrush);
+            HGDIOBJ op = SelectObject(hdc, gPen);
+
+            int gx = startX;
+            int gy = centerY - glyphSz / 2;
+            if (glyph == BtnGlyph::RecordDot) {
+                Ellipse(hdc, gx, gy, gx + glyphSz, gy + glyphSz);
+            } else if (glyph == BtnGlyph::StopSquare) {
+                Rectangle(hdc, gx + 1, gy + 1, gx + glyphSz - 1, gy + glyphSz - 1);
+            } else if (glyph == BtnGlyph::PauseBars) {
+                int barW = std::max(2, glyphSz / 3);
+                Rectangle(hdc, gx + 1, gy, gx + 1 + barW, gy + glyphSz);
+                Rectangle(hdc, gx + glyphSz - 1 - barW, gy, gx + glyphSz - 1, gy + glyphSz);
+            } else if (glyph == BtnGlyph::PlayTri) {
+                POINT pts[3] = {
+                    { gx + 1, gy },
+                    { gx + 1, gy + glyphSz },
+                    { gx + glyphSz, centerY }
+                };
+                Polygon(hdc, pts, 3);
+            }
+
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(gBrush);
+            DeleteObject(gPen);
+
+            RECT labelRc = textRc;
+            labelRc.left = startX + glyphSz + gap;
+            DrawTextW(hdc, text, -1, &labelRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            DrawTextW(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        SelectObject(hdc, oldFont);
         return TRUE;
     }
 
@@ -2711,63 +3003,165 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         RECT rc;
         GetClientRect(hWnd, &rc);
+        int cw = std::max(1, static_cast<int>(rc.right - rc.left));
+        int ch = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
         HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP memBitmap = CreateCompatibleBitmap(hdc, rc.right - rc.left, rc.bottom - rc.top);
+        HBITMAP memBitmap = CreateCompatibleBitmap(hdc, cw, ch);
         HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, memBitmap);
 
         FillRect(memDC, &rc, hBrushBg_);
-
-        int mainW = isLibraryOpen_ ? 940 : (rc.right - 40);
-
-        // Top Status String
-        SetTextColor(memDC, kColorCyan);
         SetBkMode(memDC, TRANSPARENT);
-        SelectObject(memDC, hFontStatus_);
-        TextOutW(memDC, 20, 8, currentStatusText_.c_str(), static_cast<int>(currentStatusText_.length()));
 
-        // 1. Top Gradient Banner (#1e40af -> #0891b2)
-        TRIVERTEX vertex[2];
-        vertex[0].x = 20;
-        vertex[0].y = 28;
-        vertex[0].Red = 0x1e00;
-        vertex[0].Green = 0x4000;
-        vertex[0].Blue = 0xaf00;
-        vertex[0].Alpha = 0x0000;
+        const int dy = isCaptureAppsExpanded_ ? 136 : 0;
+        const int mainLeft = s(20);
+        const int mainRight = s(840);
+        const int cardRadius = s(10);
 
-        vertex[1].x = 20 + mainW;
-        vertex[1].y = 104;
-        vertex[1].Red = 0x0800;
-        vertex[1].Green = 0x9100;
-        vertex[1].Blue = 0xb200;
-        vertex[1].Alpha = 0x0000;
+        // 1. Title Header Bar (full width, clean dark surface + bottom divider)
+        RECT hdrRc{ 0, 0, cw, s(68) };
+        FillRect(memDC, &hdrRc, hBrushHeader_);
+        {
+            HPEN divPen = CreatePen(PS_SOLID, 1, kColorBorder);
+            HGDIOBJ op = SelectObject(memDC, divPen);
+            MoveToEx(memDC, 0, s(68), nullptr);
+            LineTo(memDC, cw, s(68));
+            SelectObject(memDC, op);
+            DeleteObject(divPen);
+        }
 
-        GRADIENT_RECT gRect{0, 1};
-        GradientFill(memDC, vertex, 2, &gRect, 1, GRADIENT_FILL_RECT_H);
+        // App name + subtitle
+        HGDIOBJ oldFont = SelectObject(memDC, hFontHeader_);
+        SetTextColor(memDC, RGB(248, 250, 252));
+        TextOutW(memDC, s(20), s(11), L"HeroRecorder", 12);
 
-        // Banner Text
-        SetTextColor(memDC, RGB(255, 255, 255));
-        SelectObject(memDC, hFontHeader_);
-        TextOutW(memDC, 36, 36, L"HeroRecorder", 12);
-
-        SetTextColor(memDC, RGB(200, 230, 255));
         SelectObject(memDC, hFontSubtitle_);
-        TextOutW(memDC, 36, 70, L"Simple, powerful, and clean recording.", 38);
-
-        // 2. GroupBox Card: Audio Sources and Levels
-        int cardBottom = 308 + (isCaptureAppsExpanded_ ? 104 : 0);
-        RECT cardRc{20, 114, 20 + mainW, cardBottom};
-        HGDIOBJ oBrush = SelectObject(memDC, hBrushCard_);
-        HGDIOBJ oPen = SelectObject(memDC, hPenBorder_);
-        RoundRect(memDC, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, 10, 10);
-        SelectObject(memDC, oBrush);
-        SelectObject(memDC, oPen);
-
-        // GroupBox Title Text
         SetTextColor(memDC, kColorMuted);
-        SelectObject(memDC, hFontStatus_);
-        TextOutW(memDC, 34, 118, L"Audio Sources and Levels", 24);
+        TextOutW(memDC, s(21), s(42), L"Accessible Audio Recorder", 25);
 
-        BitBlt(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, memDC, 0, 0, SRCCOPY);
+        // Status Pill Badge on right of header bar
+        {
+            COLORREF pillFill = RGB(13, 43, 62);
+            COLORREF pillBorder = kColorCyan;
+            COLORREF pillDot = kColorCyan;
+            COLORREF pillText = RGB(224, 242, 254);
+
+            if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
+                pillFill = RGB(59, 18, 25);
+                pillBorder = RGB(239, 68, 68);
+                pillDot = RGB(239, 68, 68);
+                pillText = RGB(254, 226, 226);
+            } else if (currentStatusText_ == L"PAUSED" || currentStatusText_ == L"PREVIEWING" ||
+                       currentStatusText_ == L"GET READY") {
+                pillFill = RGB(59, 40, 10);
+                pillBorder = RGB(245, 158, 11);
+                pillDot = RGB(245, 158, 11);
+                pillText = RGB(254, 243, 199);
+            } else if (currentStatusText_ == L"ERROR") {
+                pillFill = RGB(69, 10, 10);
+                pillBorder = RGB(244, 63, 94);
+                pillDot = RGB(244, 63, 94);
+                pillText = RGB(255, 228, 230);
+            } else if (currentStatusText_ == L"FINALIZING..." || currentStatusText_ == L"INITIALIZING...") {
+                pillFill = RGB(30, 41, 59);
+                pillBorder = RGB(100, 116, 139);
+                pillDot = kColorMuted;
+                pillText = kColorText;
+            }
+
+            SelectObject(memDC, hFontStatus_);
+            SIZE txtSz{};
+            GetTextExtentPoint32W(memDC, currentStatusText_.c_str(),
+                                  static_cast<int>(currentStatusText_.length()), &txtSz);
+            int dotSz = s(8);
+            int pillH = s(28);
+            int pillW = s(14) + dotSz + s(8) + txtSz.cx + s(14);
+            int pillRight = mainRight;
+            int pillLeft = std::max(s(260), pillRight - pillW);
+            int pillTop = s(20);
+            int pillBottom = pillTop + pillH;
+
+            HBRUSH pBrush = CreateSolidBrush(pillFill);
+            HPEN pPen = CreatePen(PS_SOLID, 1, pillBorder);
+            HGDIOBJ ob = SelectObject(memDC, pBrush);
+            HGDIOBJ op = SelectObject(memDC, pPen);
+            RoundRect(memDC, pillLeft, pillTop, pillRight, pillBottom, pillH, pillH);
+            SelectObject(memDC, ob);
+            SelectObject(memDC, op);
+            DeleteObject(pBrush);
+            DeleteObject(pPen);
+
+            HBRUSH dBrush = CreateSolidBrush(pillDot);
+            HPEN dPen = CreatePen(PS_SOLID, 1, pillDot);
+            ob = SelectObject(memDC, dBrush);
+            op = SelectObject(memDC, dPen);
+            int dotX = pillLeft + s(12);
+            int dotY = pillTop + (pillH - dotSz) / 2;
+            Ellipse(memDC, dotX, dotY, dotX + dotSz, dotY + dotSz);
+            SelectObject(memDC, ob);
+            SelectObject(memDC, op);
+            DeleteObject(dBrush);
+            DeleteObject(dPen);
+
+            RECT badgeTxtRc{ dotX + dotSz + s(8), pillTop, pillRight - s(10), pillBottom };
+            SetTextColor(memDC, pillText);
+            DrawTextW(memDC, currentStatusText_.c_str(), -1, &badgeTxtRc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        // Helper to draw a grouped card
+        auto draw_card = [&](int left, int top, int right, int bottom, HBRUSH fill, HPEN border) {
+            HGDIOBJ ob = SelectObject(memDC, fill);
+            HGDIOBJ op = SelectObject(memDC, border);
+            RoundRect(memDC, left, top, right, bottom, cardRadius, cardRadius);
+            SelectObject(memDC, ob);
+            SelectObject(memDC, op);
+        };
+
+        // 2. Card 1: Audio Sources & Levels
+        draw_card(mainLeft, s(84), mainRight, s(282 + dy), hBrushCard_, hPenBorder_);
+        SelectObject(memDC, hFontSection_);
+        SetTextColor(memDC, kColorMuted);
+        TextOutW(memDC, s(36), s(96), L"AUDIO SOURCES & LEVELS", 22);
+        {
+            HPEN divPen = CreatePen(PS_SOLID, 1, kColorDivider);
+            HGDIOBJ op = SelectObject(memDC, divPen);
+            MoveToEx(memDC, s(36), s(118), nullptr);
+            LineTo(memDC, s(824), s(118));
+            SelectObject(memDC, op);
+            DeleteObject(divPen);
+        }
+
+        // 3. Card 2: Voice Processing
+        draw_card(mainLeft, s(296 + dy), mainRight, s(370 + dy), hBrushCard_, hPenBorder_);
+        SelectObject(memDC, hFontSection_);
+        SetTextColor(memDC, kColorMuted);
+        TextOutW(memDC, s(36), s(306 + dy), L"VOICE PROCESSING", 16);
+
+        // 4. Card 3: Session Status & Timer Well (state-tinted border)
+        {
+            COLORREF wellBorderCol = kColorBorder;
+            if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
+                wellBorderCol = RGB(220, 38, 38);
+            } else if (currentStatusText_ == L"PAUSED" || currentStatusText_ == L"PREVIEWING" ||
+                       currentStatusText_ == L"GET READY") {
+                wellBorderCol = RGB(217, 119, 6);
+            } else if (currentStatusText_ == L"ERROR") {
+                wellBorderCol = RGB(225, 29, 72);
+            }
+            HPEN wellPen = CreatePen(PS_SOLID, 1, wellBorderCol);
+            draw_card(mainLeft, s(384 + dy), mainRight, s(496 + dy), hBrushWell_, wellPen);
+            DeleteObject(wellPen);
+        }
+
+        // 5. Library Side Panel Card (when open)
+        if (isLibraryOpen_) {
+            draw_card(s(856), s(84), s(1240), s(556 + dy), hBrushCard_, hPenBorder_);
+        }
+
+        SelectObject(memDC, oldFont);
+
+        BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
 
         SelectObject(memDC, oldBitmap);
         DeleteObject(memBitmap);

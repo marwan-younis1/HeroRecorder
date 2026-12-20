@@ -47,7 +47,10 @@ private:
     LRESULT WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void create_controls();
+    void create_fonts();
+    void apply_fonts();
     void update_layout();
+    int s(int dip) const noexcept { return MulDiv(dip, static_cast<int>(dpi_), 96); }
     void refresh_devices();
     void sync_ui_from_settings();
     void sync_settings_from_ui();
@@ -91,14 +94,20 @@ private:
 
     HINSTANCE hInstance_{nullptr};
     HWND hWnd_{nullptr};
+    UINT dpi_{96};
 
     // Main Panel Controls
+    HWND hLblMode_{nullptr};
     HWND hComboMode_{nullptr};
+    HWND hLblMic_{nullptr};
     HWND hComboMic_{nullptr};
+    HWND hLblMicVolStatic_{nullptr};
     HWND hSliderMicVol_{nullptr};
     HWND hLblMicVol_{nullptr};
 
+    HWND hLblSys_{nullptr};
     HWND hComboSys_{nullptr};
+    HWND hLblSysVolStatic_{nullptr};
     HWND hSliderSysVol_{nullptr};
     HWND hLblSysVol_{nullptr};
 
@@ -140,12 +149,15 @@ private:
 
     // GDI Resources
     HFONT hFontMain_{nullptr};
+    HFONT hFontSection_{nullptr};
     HFONT hFontLarge_{nullptr};
     HFONT hFontStatus_{nullptr};
     HFONT hFontHeader_{nullptr};
     HFONT hFontSubtitle_{nullptr};
     HBRUSH hBrushBg_{nullptr};
+    HBRUSH hBrushHeader_{nullptr};
     HBRUSH hBrushCard_{nullptr};
+    HBRUSH hBrushWell_{nullptr};
     HBRUSH hBrushBorder_{nullptr};
     HBRUSH hBrushMeterBg_{nullptr};
     HPEN hPenBorder_{nullptr};
