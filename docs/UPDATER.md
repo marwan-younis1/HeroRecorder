@@ -7,7 +7,7 @@ HTTPS. Nothing else is contacted, nothing is sent, and no account is needed.
 
     https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json
 
-The URL lives in `settings.json` as `update.manifest_url` so it can be changed
+The URL lives in `settings.ini` as `update_manifest_url`, so it can be changed
 without a rebuild. The value above is the real one for this repository.
 
 ## The file
@@ -30,10 +30,13 @@ without a rebuild. The value above is the real one for this repository.
 - `version` is the newest published version, in `MAJOR.MINOR.PATCH` form.
 - `minimum_supported` is the oldest version still supported. A running version
   below it should tell the user the update is required rather than optional.
-- `assets.*.url` is the direct download. `sha256` is the lowercase hex digest of
-  the file; when it is empty the download must not be verified, and the updater
-  should say so rather than pretend.
-- `size` is bytes, for progress display. Zero means unknown.
+- `assets.*.url` is the direct download.
+- `assets.*.sha256` is the lowercase hex digest of that file. It is filled in
+  at release time from the artefact itself, never by hand and never in advance.
+  While it is empty the updater must not verify, and must tell the user the
+  download could not be checked. An empty digest is a release that has not
+  finished publishing, not a licence to skip verification silently.
+- `assets.*.size` is bytes, for progress display. Zero means unknown.
 
 ## Rules for the checker
 
@@ -46,18 +49,22 @@ without a rebuild. The value above is the real one for this repository.
 5. Only when the manifest version is newer than the running version, and the
    user has not skipped that exact version, offer the update.
 6. On download, verify `sha256` when it is present. If it does not match, stop
-   and say the download was damaged; never run it.
+   and say the download was damaged; never run it. If it is absent, say the
+   download could not be verified before offering to run it.
 7. Offer both the installer and the portable zip, since the portable build is
    what screen-reader users often keep on a stick.
-8. Remember a skipped version in `settings.json` so the prompt does not return
+8. Remember a skipped version in `settings.ini` so the prompt does not return
    until something newer appears.
 
 ## Publishing a release
 
 1. Bump the version in the build, rebuild, run `build_and_package.bat`.
-2. Compute the digests: `certutil -hashfile HeroRecorder_Setup_vX.Y.Z.exe SHA256`
-   and the same for the portable zip.
-3. Create a GitHub release tagged `vX.Y.Z`, attach both files.
-4. Update `version.json` on `main` with the new version, URLs, digests and sizes.
-   The manifest is what the app reads, so it is the switch that publishes the
-   update. Commit it only when the release assets are actually uploaded.
+2. Compute the digests and sizes from the artefacts that will actually be
+   uploaded:
+   `certutil -hashfile HeroRecorder_Setup_vX.Y.Z.exe SHA256`, the same for the
+   portable zip, and their byte sizes.
+3. Create the GitHub release tagged `vX.Y.Z`, attach both files.
+4. Update `version.json` on `main` with the new version, URLs, digests and
+   sizes, then commit it. The manifest is what the app reads, so committing it
+   is the step that publishes the update; do it only after the assets are
+   uploaded, and never with empty digests.
