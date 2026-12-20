@@ -8,13 +8,13 @@
   "assets": {
     "installer": {
       "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.0/HeroRecorder_Setup_v3.0.0.exe",
-      "sha256": "",
-      "size": 0
+      "sha256": "b5571d17e423c714555db2625f0757536158a9dceb655ffd3ec2a19b5bf30d56",
+      "size": 2493985
     },
     "portable": {
       "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.0/HeroRecorder_Portable_v3.0.0.zip",
-      "sha256": "",
-      "size": 0
+      "sha256": "f1759fc004b4ecd1e97bc8be6471d5c79ae4543a49e580d2ab58a0d6091b6286",
+      "size": 564186
     }
   }
 }
