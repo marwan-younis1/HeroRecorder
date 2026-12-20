@@ -449,7 +449,7 @@ UpdateCheckResult evaluate_update_manifest(const UpdateManifest& manifest,
         res.status = UpdateCheckStatus::UpdateAvailable;
         res.manifest = manifest;
         res.shouldAnnounce = true;
-        res.announcement = L"Update available, version " + manifest.version + L". Press Alt+U to review.";
+        res.announcement = L"Update available, version " + manifest.version + L". Press Ctrl+Shift+U to review.";
         return res;
     }
 

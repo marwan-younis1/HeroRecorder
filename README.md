@@ -68,7 +68,8 @@ In the main window:
 
 - `F1` keyboard shortcuts and accessibility help
 - `Ctrl + L` recordings library, `Ctrl + ,` preferences
-- `Alt + F` file menu, `Alt + H` help menu
+- `Ctrl+Shift+A` capture apps, `Ctrl+Shift+U` review an available update
+- `Alt + F` file menu, `Alt + H` help menu (includes `Check for Updates`)
 - `Alt + M` recording mode, `Alt + I` microphone device, `Alt + S` system
   device
 - `Alt + V` microphone volume, `Alt + Y` system volume, `Alt + R` refresh
@@ -101,9 +102,12 @@ Two builds are published for each version:
 ## Updates
 
 HeroRecorder can check for a newer version from inside the program and offer to
-download it. The check reads one small JSON file from this repository, is
-silent when the machine is offline or the check fails, and never delays
-startup. The format and the rules are in
+download it. It checks once in the background after startup (or manually from
+`Help -> Check for Updates`), announces available updates without stealing focus
+so you can press `Ctrl+Shift+U` to review, verifies downloads with SHA-256, and
+never runs anything automatically. The check reads one small JSON file from this
+repository, is silent when the machine is offline or the check fails, and never
+delays startup. The format and the rules are in
 [docs/UPDATER.md](docs/UPDATER.md).
 
 ## Build from source

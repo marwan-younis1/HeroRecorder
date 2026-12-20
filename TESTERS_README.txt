@@ -21,6 +21,8 @@ When saving finishes, your screen reader announces "Stopped, saved as" followed 
 By default, recordings are saved in your Music folder inside a subfolder named HeroRecorder.
 Press Ctrl+L inside HeroRecorder to open the Library panel and play, copy, or delete recordings.
 Press Ctrl+, inside HeroRecorder to open Preferences and change the save folder.
+Open the Help menu with Alt+H and choose Check for Updates to check manually for a new version.
+If an update is announced after startup, press Ctrl+Shift+U to review it and choose whether to download, skip, or decide later.
 
 What to Try
 1. Mic only: press Alt+M, choose Mic Only, record a short clip with Alt+T, stop with Alt+T, and play it in the Library with Ctrl+L.

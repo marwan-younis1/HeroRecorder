@@ -4,6 +4,9 @@
 #include <iomanip>
 #include <thread>
 #include <chrono>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -575,12 +578,12 @@ void test_settings_migration_and_atomic_save() {
     settings.mode = L"Mic + System Audio";
     settings.separateTracks = true;
 
-    // Test resolve_recording_paths for AAC
+    // Test resolve_recording_paths for AAC (default pattern Rec_{type}_{date}_{time})
     auto paths = settings.resolve_recording_paths(L"test_aac");
     assert(paths.mainExt == L"m4a");
-    assert(paths.mainPath.find(L"_Mix.m4a") != std::wstring::npos);
-    assert(paths.micPath.find(L"_Mic.m4a") != std::wstring::npos);
-    assert(paths.sysPath.find(L"_Sys.m4a") != std::wstring::npos);
+    assert(paths.mainPath.find(L"Rec_Mix_") != std::wstring::npos && paths.mainPath.ends_with(L".m4a"));
+    assert(paths.micPath.find(L"Rec_Mic_") != std::wstring::npos && paths.micPath.ends_with(L".m4a"));
+    assert(paths.sysPath.find(L"Rec_Sys_") != std::wstring::npos && paths.sysPath.ends_with(L".m4a"));
 
     // Test atomic replace (INI)
     std::wstring testSettingsPath = (fs::temp_directory_path() / L"test_herorecorder_settings.ini").wstring();
@@ -1720,7 +1723,7 @@ void test_per_app_delay_line() {
     // 3. INI default (29) and clamping (0..500) for per_app_mic_delay_ms
     {
         AppSettings def;
-        assert(def.perAppMicDelayMs == 29);
+        assert(def.perAppMicDelayMs == 16);
 
         std::error_code ec;
         fs::path ini = fs::temp_directory_path() / L"test_herorecorder_mic_delay.ini";

@@ -18,6 +18,10 @@ The first version published here. What it does, in the order a user meets it:
 - Screen-reader work throughout: one speech path per message, accessible names
   on owner-drawn controls, mnemonics on every control, sliders that announce
   their value without repeating their name, and an F1 help dialog.
+- Built-in update check: runs once in the background after startup (or manually
+  from Help > Check for Updates), announces available updates without stealing
+  focus so you can press Ctrl+Shift+U to review, downloads with SHA-256 digest
+  verification, and never runs anything by itself.
 
 The entries below are the engineering log for this version, newest first.
 
