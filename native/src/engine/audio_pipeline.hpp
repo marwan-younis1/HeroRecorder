@@ -103,7 +103,7 @@ public:
     uint64_t drift_inserts() const noexcept { return driftInserts_.load(std::memory_order_relaxed); }
     uint64_t drift_drops() const noexcept { return driftDrops_.load(std::memory_order_relaxed); }
     double current_drift_ratio() const noexcept { return currentDriftRatio_.load(std::memory_order_relaxed); }
-    bool is_rnnoise_fallback() const noexcept { return rnnoiseFallbackActive_; }
+    bool is_rnnoise_fallback() const noexcept { return rnnoiseFallbackActive_.load(std::memory_order_acquire); }
     bool did_encoder_fallback() const noexcept { return encoderFallbackActive_; }
     const std::wstring& encoder_fallback_message() const noexcept { return encoderFallbackMessage_; }
     bool is_per_app_active() const noexcept { return perAppActive_; }
@@ -166,7 +166,7 @@ private:
     std::mutex rnnoiseMutex_;
     uint32_t activeSampleRate_{48000};
     bool rnnoiseInitialized_{false};
-    bool rnnoiseFallbackActive_{false};
+    std::atomic<bool> rnnoiseFallbackActive_{false};
 
     // Direct zero-latency PCM WAV audio writers during live recording
     WavWriter mainWavWriter_;
@@ -190,6 +190,7 @@ private:
         std::mutex mtx;
         std::condition_variable cv;
         bool done{false};
+        bool ownerAlive{true};
     };
 
     std::thread mixerThread_;
@@ -208,7 +209,7 @@ private:
     LARGE_INTEGER qpcFreq_{};
     LARGE_INTEGER qpcMixerStart_{};
     LARGE_INTEGER qpcMixerPauseStart_{};
-    int64_t qpcMixerPausedTicks_{0};
+    std::atomic<int64_t> qpcMixerPausedTicks_{0};
 
     // Dynamic adaptive drift compensation
     AudioResampler sysDriftResampler_{48000, 48000, 2};

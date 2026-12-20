@@ -54,7 +54,7 @@ public:
         *this = std::move(other);
     }
 
-    WavWriter& operator=(WavWriter&& other) noexcept {
+    WavWriter& operator=(WavWriter&& other) {
         if (this != &other) {
             close();
             bool restartWorker = false;
@@ -67,7 +67,9 @@ public:
                 if (other.asyncState_->workerThread.joinable()) {
                     other.asyncState_->workerThread.join();
                 }
-                restartWorker = (other.file_ != nullptr);
+                restartWorker = (other.file_ != nullptr) &&
+                                !other.writeError_.load(std::memory_order_relaxed) &&
+                                !other.asyncState_->limitReached.load(std::memory_order_relaxed);
             }
             file_ = other.file_;
             filePath_ = std::move(other.filePath_);
@@ -94,6 +96,9 @@ public:
 
     bool open(const std::wstring& filePath, uint32_t sampleRate = 48000, uint16_t channels = 2, bool writeFloat = false) {
         close();
+        if (sampleRate == 0 || channels == 0) {
+            return false;
+        }
 
         errno_t err = _wfopen_s(&file_, filePath.c_str(), L"wb");
         if (err != 0 || !file_) {
@@ -218,13 +223,16 @@ public:
 
         if (file_) {
             patch_header();
-            std::fflush(file_);
-            std::fclose(file_);
+            if (std::fflush(file_) != 0) {
+                writeError_.store(true, std::memory_order_release);
+            }
+            if (std::fclose(file_) != 0) {
+                writeError_.store(true, std::memory_order_release);
+            }
             file_ = nullptr;
         }
         totalFramesWritten_.store(0, std::memory_order_relaxed);
         totalFramesCommitted_ = 0;
-        writeError_.store(false, std::memory_order_relaxed);
         filePath_.clear();
     }
 
@@ -301,7 +309,9 @@ private:
                 } else {
                     pcmBuffer.resize(totalSamples);
                     for (size_t i = 0; i < totalSamples; ++i) {
-                        float val = std::clamp(chunk.samples[i], -1.0f, 1.0f);
+                        float s = chunk.samples[i];
+                        if (!std::isfinite(s)) s = 0.0f;
+                        float val = std::clamp(s, -1.0f, 1.0f);
                         int32_t pcmVal = static_cast<int32_t>(val * 32767.0f);
                         pcmBuffer[i] = static_cast<int16_t>(std::clamp(pcmVal, -32768, 32767));
                     }

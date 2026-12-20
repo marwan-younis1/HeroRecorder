@@ -195,8 +195,13 @@ public:
         }
 
         const double ratio = get_current_ratio();
+        if (channels_ == 0 || ratio <= 0.0 || !std::isfinite(ratio)) {
+            outSamples.clear();
+            return;
+        }
         // Estimate output frames
-        const uint32_t estimatedOutFrames = static_cast<uint32_t>(std::ceil((inFrames - phase_) / ratio)) + 2;
+        const double remaining = std::max(0.0, static_cast<double>(inFrames) - phase_);
+        const uint32_t estimatedOutFrames = static_cast<uint32_t>(std::ceil(remaining / ratio)) + 2;
         outSamples.clear();
         outSamples.reserve(estimatedOutFrames * channels_);
 

@@ -345,6 +345,10 @@ void ProcessLoopbackCapture::capture_thread_proc() {
             continue;
         }
 
+        if (waitResult == WAIT_FAILED) {
+            break;
+        }
+
         if (waitResult != WAIT_OBJECT_0 + 1) {
             continue;
         }
@@ -356,6 +360,7 @@ void ProcessLoopbackCapture::capture_thread_proc() {
             break;
         }
 
+        bool invalidated = false;
         while (SUCCEEDED(hr) && nextPacketSize > 0) {
             BYTE* data = nullptr;
             UINT32 numFrames = 0;
@@ -364,6 +369,7 @@ void ProcessLoopbackCapture::capture_thread_proc() {
             hr = captureClient_->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
                 isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
                 break;
             }
             if (FAILED(hr)) {
@@ -396,10 +402,25 @@ void ProcessLoopbackCapture::capture_thread_proc() {
                 totalFramesCaptured_.fetch_add(numFrames, std::memory_order_relaxed);
             }
 
-            captureClient_->ReleaseBuffer(numFrames);
+            HRESULT hrRel = captureClient_->ReleaseBuffer(numFrames);
+            if (hrRel == AUDCLNT_E_DEVICE_INVALIDATED || hrRel == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
+                break;
+            }
             hr = captureClient_->GetNextPacketSize(&nextPacketSize);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
+                break;
+            }
+        }
+        if (invalidated) {
+            break;
         }
     }
+
+    isRunning_.store(false, std::memory_order_release);
 
     if (mmcssHandle) {
         AvRevertMmThreadCharacteristics(mmcssHandle);

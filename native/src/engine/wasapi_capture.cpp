@@ -28,6 +28,22 @@ bool WasapiStreamCapture::initialize(IMMDevice* device, AudioFrameCallback callb
     totalFramesCaptured_.store(0, std::memory_order_relaxed);
     isPaused_.store(false, std::memory_order_relaxed);
 
+    auto cleanup_init = [this]() {
+        if (wavWriter_.is_open()) {
+            wavWriter_.close();
+        }
+        if (stopEvent_) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+        }
+        if (sampleReadyEvent_) {
+            CloseHandle(sampleReadyEvent_);
+            sampleReadyEvent_ = nullptr;
+        }
+        captureClient_.Reset();
+        audioClient_.Reset();
+    };
+
     HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                   reinterpret_cast<void**>(audioClient_.GetAddressOf()));
     if (FAILED(hr) || !audioClient_) {
@@ -37,6 +53,7 @@ bool WasapiStreamCapture::initialize(IMMDevice* device, AudioFrameCallback callb
     WAVEFORMATEX* mixFormat = nullptr;
     hr = audioClient_->GetMixFormat(&mixFormat);
     if (FAILED(hr) || !mixFormat) {
+        cleanup_init();
         return false;
     }
 
@@ -72,24 +89,9 @@ bool WasapiStreamCapture::initialize(IMMDevice* device, AudioFrameCallback callb
     CoTaskMemFree(mixFormat);
 
     if (FAILED(hr)) {
+        cleanup_init();
         return false;
     }
-
-    auto cleanup_init = [this]() {
-        if (wavWriter_.is_open()) {
-            wavWriter_.close();
-        }
-        if (stopEvent_) {
-            CloseHandle(stopEvent_);
-            stopEvent_ = nullptr;
-        }
-        if (sampleReadyEvent_) {
-            CloseHandle(sampleReadyEvent_);
-            sampleReadyEvent_ = nullptr;
-        }
-        captureClient_.Reset();
-        audioClient_.Reset();
-    };
 
     sampleReadyEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!sampleReadyEvent_) {
@@ -138,10 +140,6 @@ bool WasapiStreamCapture::start() {
 
     ResetEvent(stopEvent_);
     isDeviceInvalidated_.store(false, std::memory_order_relaxed);
-    QueryPerformanceFrequency(&qpcFrequency_);
-    QueryPerformanceCounter(&qpcStart_);
-    qpcLastPacketTime_ = qpcStart_;
-    totalPausedTicks_ = 0;
     totalFramesCaptured_.store(0, std::memory_order_relaxed);
 
     HRESULT hr = audioClient_->Start();
@@ -155,20 +153,11 @@ bool WasapiStreamCapture::start() {
 }
 
 void WasapiStreamCapture::pause() {
-    if (!isPaused_.exchange(true, std::memory_order_acq_rel)) {
-        QueryPerformanceCounter(&qpcPauseStart_);
-    }
+    isPaused_.store(true, std::memory_order_release);
 }
 
 void WasapiStreamCapture::resume() {
-    if (isPaused_.exchange(false, std::memory_order_acq_rel)) {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        if (qpcFrequency_.QuadPart > 0 && now.QuadPart > qpcPauseStart_.QuadPart) {
-            totalPausedTicks_ += (now.QuadPart - qpcPauseStart_.QuadPart);
-        }
-        qpcLastPacketTime_ = now;
-    }
+    isPaused_.store(false, std::memory_order_release);
 }
 
 void WasapiStreamCapture::stop() {
@@ -219,9 +208,6 @@ void WasapiStreamCapture::capture_thread_proc() {
         AvSetMmThreadPriority(mmcssHandle, AVRT_PRIORITY_CRITICAL);
     }
 
-    QueryPerformanceCounter(&qpcStart_);
-    qpcLastPacketTime_ = qpcStart_;
-
     HANDLE waitHandles[2] = { stopEvent_, sampleReadyEvent_ };
     std::vector<float> decodedSamples;
     decodedSamples.reserve(4096);
@@ -244,6 +230,10 @@ void WasapiStreamCapture::capture_thread_proc() {
             continue;
         }
 
+        if (waitResult == WAIT_FAILED) {
+            break;
+        }
+
         if (waitResult != WAIT_OBJECT_0 + 1) {
             continue;
         }
@@ -256,6 +246,7 @@ void WasapiStreamCapture::capture_thread_proc() {
             break;
         }
 
+        bool invalidated = false;
         while (SUCCEEDED(hr) && nextPacketSize > 0) {
             BYTE* data = nullptr;
             UINT32 numFrames = 0;
@@ -264,6 +255,7 @@ void WasapiStreamCapture::capture_thread_proc() {
             hr = captureClient_->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
                 isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
                 break;
             }
             if (FAILED(hr)) {
@@ -319,10 +311,25 @@ void WasapiStreamCapture::capture_thread_proc() {
                 }
             }
 
-            captureClient_->ReleaseBuffer(numFrames);
+            HRESULT hrRel = captureClient_->ReleaseBuffer(numFrames);
+            if (hrRel == AUDCLNT_E_DEVICE_INVALIDATED || hrRel == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
+                break;
+            }
             hr = captureClient_->GetNextPacketSize(&nextPacketSize);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                isDeviceInvalidated_.store(true, std::memory_order_release);
+                invalidated = true;
+                break;
+            }
+        }
+        if (invalidated) {
+            break;
         }
     }
+
+    isRunning_.store(false, std::memory_order_release);
 
     if (mmcssHandle) {
         AvRevertMmThreadCharacteristics(mmcssHandle);

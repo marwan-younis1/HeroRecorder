@@ -442,7 +442,13 @@ std::wstring show_key_capture_dialog(HWND parentHwnd) {
     AccessibilityManager::instance().speak(L"Listening for shortcut", hKeyDlg);
 
     MSG msg{};
-    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (state.running) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
             int vk = static_cast<int>(msg.wParam);
             if (vk != VK_CONTROL && vk != VK_SHIFT && vk != VK_MENU && vk != VK_LWIN && vk != VK_RWIN) {
@@ -824,6 +830,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         if (id == IDC_BTN_CANCEL) {
             ctx->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
             return 0;
         }
 
@@ -905,7 +912,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
             std::vector<std::wstring> currentSel;
             for (const auto& r : ctx->captureAppRows) {
                 if (r.checked) {
-                    currentSel.push_back(!r.exePath.empty() ? r.exePath : r.exeName);
+                    std::wstring entry = !r.exePath.empty() ? r.exePath : (!r.exeName.empty() ? r.exeName : (r.processId != 0 ? std::to_wstring(r.processId) : L""));
+                    if (!entry.empty()) currentSel.push_back(std::move(entry));
                 }
             }
             populate_capture_apps_list(ctx, currentSel);
@@ -1012,7 +1020,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
                 ctx->settings->captureApps.clear();
                 for (const auto& r : ctx->captureAppRows) {
                     if (r.checked && ctx->settings->captureApps.size() < kMaxPerAppClients) {
-                        std::wstring entry = !r.exePath.empty() ? r.exePath : r.exeName;
+                        std::wstring entry = !r.exePath.empty() ? r.exePath : (!r.exeName.empty() ? r.exeName : (r.processId != 0 ? std::to_wstring(r.processId) : L""));
                         if (!entry.empty()) {
                             ctx->settings->captureApps.push_back(std::move(entry));
                         }
@@ -1092,7 +1100,11 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
                                WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
                                CW_USEDEFAULT, CW_USEDEFAULT, 720, 600,
                                parentHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!hDlg) return false;
+    if (!hDlg) {
+        if (ctx.hPageBrush) DeleteObject(ctx.hPageBrush);
+        if (ctx.hDlgBrush) DeleteObject(ctx.hDlgBrush);
+        return false;
+    }
 
     ctx.hDlg = hDlg;
     SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&ctx));
@@ -1168,6 +1180,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
                                       0, 0, 0, 0, ctx.hPageGeneral, (HMENU)IDC_SPIN_COUNT, nullptr, nullptr);
     SendMessageW(ctx.hSpinCount, UDM_SETBUDDY, (WPARAM)ctx.hEditCount, 0);
     SendMessageW(ctx.hSpinCount, UDM_SETRANGE32, 0, 10);
+    SendMessageW(ctx.hSpinCount, UDM_SETPOS32, 0, std::clamp(settings.countdownSeconds, 0, 10));
     AccessibilityManager::instance().set_accessible_name(ctx.hSpinCount, L"Countdown");
     AccessibilityManager::instance().set_accessible_role(ctx.hSpinCount, ROLE_SYSTEM_SPINBUTTON);
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinCount, format_acc_seconds_value(settings.countdownSeconds));
@@ -1361,6 +1374,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
                                       0, 0, 0, 0, ctx.hPageAudio, (HMENU)IDC_SPIN_BOOST, nullptr, nullptr);
     SendMessageW(ctx.hSpinBoost, UDM_SETBUDDY, (WPARAM)ctx.hEditBoost, 0);
     SendMessageW(ctx.hSpinBoost, UDM_SETRANGE32, 0, 30);
+    SendMessageW(ctx.hSpinBoost, UDM_SETPOS32, 0, std::clamp(settings.micBoostDb, 0, 30));
     AccessibilityManager::instance().set_accessible_name(ctx.hSpinBoost, L"Mic gain boost");
     AccessibilityManager::instance().set_accessible_role(ctx.hSpinBoost, ROLE_SYSTEM_SPINBUTTON);
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinBoost, format_acc_db_value(settings.micBoostDb));
@@ -1649,7 +1663,39 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     }
 
     MSG msg{};
-    while (ctx.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (ctx.running) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
+
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+            HWND hFocus = GetFocus();
+            if (hFocus) {
+                wchar_t cls[32]{};
+                GetClassNameW(hFocus, cls, 32);
+                HWND hCombo = nullptr;
+                if (_wcsicmp(cls, L"ComboBox") == 0) {
+                    hCombo = hFocus;
+                } else {
+                    HWND hParent = GetParent(hFocus);
+                    if (hParent) {
+                        GetClassNameW(hParent, cls, 32);
+                        if (_wcsicmp(cls, L"ComboBox") == 0) {
+                            hCombo = hParent;
+                        }
+                    }
+                }
+                if (hCombo && SendMessageW(hCombo, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+            }
+        }
+
         if (msg.message == WM_SYSKEYDOWN && (msg.wParam == 'U' || msg.wParam == 'u')) {
             TabCtrl_SetCurSel(ctx.hTab, SettingsDialog::kTabCaptureApps);
             switch_tab(&ctx, SettingsDialog::kTabCaptureApps);
@@ -1771,31 +1817,6 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
                         }
                         continue;
                     }
-                }
-            }
-        }
-
-        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
-            HWND hFocus = GetFocus();
-            if (hFocus) {
-                wchar_t cls[32]{};
-                GetClassNameW(hFocus, cls, 32);
-                HWND hCombo = nullptr;
-                if (_wcsicmp(cls, L"ComboBox") == 0) {
-                    hCombo = hFocus;
-                } else {
-                    HWND hParent = GetParent(hFocus);
-                    if (hParent) {
-                        GetClassNameW(hParent, cls, 32);
-                        if (_wcsicmp(cls, L"ComboBox") == 0) {
-                            hCombo = hParent;
-                        }
-                    }
-                }
-                if (hCombo && SendMessageW(hCombo, CB_GETDROPPEDSTATE, 0, 0) != 0) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                    continue;
                 }
             }
         }

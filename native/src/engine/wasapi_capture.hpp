@@ -62,12 +62,6 @@ private:
     std::atomic<uint64_t> totalFramesCaptured_{0};
     std::atomic<float> currentPeak_{0.0f};
 
-    LARGE_INTEGER qpcFrequency_{};
-    LARGE_INTEGER qpcStart_{};
-    LARGE_INTEGER qpcPauseStart_{};
-    LARGE_INTEGER qpcLastPacketTime_{};
-    int64_t totalPausedTicks_{0};
-
     uint32_t sampleRate_{48000};
     uint16_t channels_{2};
     uint16_t bitsPerSample_{16};

@@ -39,6 +39,7 @@ public:
 
 private:
     friend class AudioDeviceNotificationClient;
+    DeviceChangeCallback get_device_change_callback_copy();
     void on_default_device_changed(EDataFlow flow, ERole role, LPCWSTR pwstrDeviceId);
 
     ComPtr<IMMDeviceEnumerator> enumerator_;

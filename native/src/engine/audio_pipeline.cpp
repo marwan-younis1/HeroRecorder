@@ -134,6 +134,7 @@ std::wstring get_foreground_window_title_clean() {
         }
     }
     if (len <= 0) return L"HeroRecorder";
+    if (len > 255) len = 255;
 
     std::wstring clean;
     for (int i = 0; i < len; ++i) {
@@ -167,6 +168,9 @@ bool AudioPipeline::initialize(AudioDeviceManager* deviceManager) {
     deviceManager_ = deviceManager;
     if (!mixerNotifyEvent_) {
         mixerNotifyEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!mixerNotifyEvent_) {
+            return false;
+        }
     }
     return true;
 }
@@ -191,13 +195,25 @@ bool AudioPipeline::finalize_sync_with_timeout(std::chrono::milliseconds timeout
             postProcessThread_.join();
             return true;
         }
+        comp->ownerAlive = false;
     }
     postProcessThread_.detach();
     return false;
 }
 
 void AudioPipeline::shutdown() {
+    if (auto comp = postProcessCompletion_) {
+        std::lock_guard<std::mutex> lock(comp->mtx);
+        comp->ownerAlive = false;
+    }
     finalize_sync();
+    micCapture_.reset();
+    sysCapture_.reset();
+    for (auto& c : perAppCaptures_) {
+        c.reset();
+    }
+    perAppCount_ = 0;
+    perAppActive_ = false;
     if (mixerNotifyEvent_) {
         CloseHandle(mixerNotifyEvent_);
         mixerNotifyEvent_ = nullptr;
@@ -652,7 +668,7 @@ void AudioPipeline::mixer_thread_proc() {
             // 2. Monotonic QPC anchor: reconcile missing silence frames according to wall-clock time
             LARGE_INTEGER qpcNow;
             QueryPerformanceCounter(&qpcNow);
-            int64_t activeTicks = qpcNow.QuadPart - qpcMixerStart_.QuadPart - qpcMixerPausedTicks_;
+            int64_t activeTicks = qpcNow.QuadPart - qpcMixerStart_.QuadPart - qpcMixerPausedTicks_.load(std::memory_order_acquire);
             if (activeTicks > 0 && qpcFreq_.QuadPart > 0) {
                 uint64_t expectedFrames = static_cast<uint64_t>((static_cast<double>(activeTicks) * sr) / qpcFreq_.QuadPart);
                 uint64_t currentFrames = totalMixedFrames_.load(std::memory_order_relaxed);
@@ -661,7 +677,11 @@ void AudioPipeline::mixer_thread_proc() {
                     std::fill(sysBlock.begin(), sysBlock.end(), 0.0f);
                     while (missingFrames > 0 && isStreamingActive_.load(std::memory_order_relaxed)) {
                         uint32_t framesToWrite = static_cast<uint32_t>(std::min<uint64_t>(missingFrames, kChunkFrames));
-                        mainWavWriter_.write_frames(sysBlock.data(), framesToWrite);
+                        if (!mainWavWriter_.write_frames(sysBlock.data(), framesToWrite) || mainWavWriter_.has_write_error()) {
+                            diskWriteError_.store(true, std::memory_order_release);
+                            isStreamingActive_.store(false, std::memory_order_release);
+                            break;
+                        }
                         totalMixedFrames_.fetch_add(framesToWrite, std::memory_order_relaxed);
                         missingFrames -= framesToWrite;
                     }
@@ -756,6 +776,11 @@ bool AudioPipeline::start_recording(const AppSettings& settings) {
         }
     }
 
+    if (!deviceManager_ || !mixerNotifyEvent_) {
+        set_state(EngineState::Error, L"Audio pipeline not initialized.");
+        return false;
+    }
+
     if (mixerThread_.joinable()) mixerThread_.join();
     if (postProcessThread_.joinable()) postProcessThread_.join();
 
@@ -791,7 +816,7 @@ bool AudioPipeline::start_recording(const AppSettings& settings) {
     QueryPerformanceFrequency(&qpcFreq_);
     QueryPerformanceCounter(&qpcMixerStart_);
     qpcMixerPauseStart_.QuadPart = 0;
-    qpcMixerPausedTicks_ = 0;
+    qpcMixerPausedTicks_.store(0, std::memory_order_release);
 
     set_live_volumes(settings.micVolume, settings.systemVolume, settings.micBoostDb);
     set_live_denoise(settings.enableDenoise, settings.denoiseStrength);
@@ -1069,7 +1094,8 @@ bool AudioPipeline::start_recording(const AppSettings& settings) {
 }
 
 bool AudioPipeline::pause_recording() {
-    if (state_.load(std::memory_order_relaxed) != EngineState::Recording) {
+    EngineState expected = EngineState::Recording;
+    if (!state_.compare_exchange_strong(expected, EngineState::Paused, std::memory_order_acq_rel)) {
         return false;
     }
 
@@ -1087,7 +1113,8 @@ bool AudioPipeline::pause_recording() {
 }
 
 bool AudioPipeline::resume_recording() {
-    if (state_.load(std::memory_order_relaxed) != EngineState::Paused) {
+    EngineState expected = EngineState::Paused;
+    if (!state_.compare_exchange_strong(expected, EngineState::Recording, std::memory_order_acq_rel)) {
         return false;
     }
 
@@ -1097,7 +1124,7 @@ bool AudioPipeline::resume_recording() {
     LARGE_INTEGER qpcNow;
     QueryPerformanceCounter(&qpcNow);
     if (qpcMixerPauseStart_.QuadPart > 0 && qpcNow.QuadPart > qpcMixerPauseStart_.QuadPart) {
-        qpcMixerPausedTicks_ += (qpcNow.QuadPart - qpcMixerPauseStart_.QuadPart);
+        qpcMixerPausedTicks_.fetch_add(qpcNow.QuadPart - qpcMixerPauseStart_.QuadPart, std::memory_order_acq_rel);
     }
     qpcMixerPauseStart_.QuadPart = 0;
 
@@ -1286,6 +1313,13 @@ bool AudioPipeline::stop_recording() {
 
         if (SUCCEEDED(hrCo)) {
             CoUninitialize();
+        }
+
+        {
+            std::lock_guard<std::mutex> ownerLock(completion->mtx);
+            if (!completion->ownerAlive) {
+                return;
+            }
         }
 
         if (conversionFailed) {

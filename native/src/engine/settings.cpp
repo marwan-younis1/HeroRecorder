@@ -94,7 +94,10 @@ bool extract_json_string_array(const std::string& json, const std::string& key, 
         while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n' || json[pos] == ',')) {
             pos++;
         }
-        if (pos >= json.size() || json[pos] == ']') {
+        if (pos >= json.size()) {
+            return false;
+        }
+        if (json[pos] == ']') {
             return true;
         }
         if (json[pos] != '"') {
@@ -363,9 +366,10 @@ std::wstring AppSettings::get_preview_dir() {
 }
 
 std::wstring AppSettings::get_legacy_settings_file_path() {
-    wchar_t exePath[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        std::wstring path = exePath;
+    wchar_t exePath[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring path(exePath, len);
         size_t lastSlash = path.find_last_of(L"\\/");
         if (lastSlash != std::wstring::npos) {
             return path.substr(0, lastSlash) + L"\\settings.json";
@@ -392,9 +396,10 @@ std::wstring AppSettings::get_settings_file_path() {
         return dir + L"\\settings.ini";
     }
 
-    wchar_t exePath[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        std::wstring path = exePath;
+    wchar_t exePath[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring path(exePath, len);
         size_t lastSlash = path.find_last_of(L"\\/");
         if (lastSlash != std::wstring::npos) {
             return path.substr(0, lastSlash) + L"\\settings.ini";
@@ -431,7 +436,10 @@ RecordingPaths AppSettings::resolve_recording_paths(const AppSettings& settings,
     }
 
     std::wstring savePath = settings.savePath.empty() ? AppSettings::get_default_save_path() : settings.savePath;
-    CreateDirectoryW(savePath.c_str(), nullptr);
+    {
+        std::error_code dirEc;
+        fs::create_directories(fs::path(savePath), dirEc);
+    }
     if (savePath.back() != L'\\' && savePath.back() != L'/') {
         savePath += L'\\';
     }
@@ -445,8 +453,16 @@ RecordingPaths AppSettings::resolve_recording_paths(const AppSettings& settings,
     }
 
     std::wstring baseTitle = customBaseName.empty() ? L"HeroRecorder" : customBaseName;
-    std::wstring dateStr = get_current_date_str();
-    std::wstring timeStr = get_current_time_str();
+    auto nowTp = std::chrono::system_clock::now();
+    std::time_t nowTt = std::chrono::system_clock::to_time_t(nowTp);
+    std::tm nowTm{};
+    localtime_s(&nowTm, &nowTt);
+    wchar_t dateBuf[16]{};
+    wchar_t timeBuf[16]{};
+    std::wcsftime(dateBuf, std::size(dateBuf), L"%Y%m%d", &nowTm);
+    std::wcsftime(timeBuf, std::size(timeBuf), L"%H%M%S", &nowTm);
+    std::wstring dateStr(dateBuf);
+    std::wstring timeStr(timeBuf);
 
     std::wstring fn = pattern;
     fn = replace_all(fn, L"{title}", baseTitle);
@@ -595,12 +611,12 @@ bool AppSettings::load(const std::wstring& filePath) {
         sampleRate = static_cast<uint32_t>(sr);
     }
 
-    countdownSeconds = static_cast<int>(GetPrivateProfileIntW(kIniSection, L"countdown", countdownSeconds, actualPath.c_str()));
+    countdownSeconds = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"countdown", countdownSeconds, actualPath.c_str())), 0, 10);
     denoiseStrength  = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"denoise_strength", denoiseStrength, actualPath.c_str())), 0, 100);
-    micBoostDb       = static_cast<int>(GetPrivateProfileIntW(kIniSection, L"mic_boost", micBoostDb, actualPath.c_str()));
+    micBoostDb       = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"mic_boost", micBoostDb, actualPath.c_str())), 0, 30);
     micVolume        = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"mic_volume", micVolume, actualPath.c_str())), 0, 200);
     systemVolume     = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"system_volume", systemVolume, actualPath.c_str())), 0, 200);
-    libraryVolume    = static_cast<int>(GetPrivateProfileIntW(kIniSection, L"library_volume", libraryVolume, actualPath.c_str()));
+    libraryVolume    = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"library_volume", libraryVolume, actualPath.c_str())), 0, 100);
     perAppMicDelayMs = std::clamp(static_cast<int>(GetPrivateProfileIntW(kIniSection, L"per_app_mic_delay_ms", perAppMicDelayMs, actualPath.c_str())), 0, 500);
 
     // Boolean fields as 0 or 1 via GetPrivateProfileIntW

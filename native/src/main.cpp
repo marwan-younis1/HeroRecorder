@@ -9,13 +9,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         return 1;
     }
 
-    herorecorder::AppWindow app;
-    if (!app.create(hInstance, nCmdShow)) {
-        CoUninitialize();
-        return 1;
+    int result = 1;
+    {
+        herorecorder::AppWindow app;
+        if (app.create(hInstance, nCmdShow)) {
+            result = app.run();
+        }
     }
-
-    int result = app.run();
 
     CoUninitialize();
     return result;

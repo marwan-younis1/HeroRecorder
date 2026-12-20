@@ -282,7 +282,9 @@ public:
         pcmBuffer_.resize(sampleCount);
 
         for (size_t i = 0; i < sampleCount; ++i) {
-            float val = std::clamp(inputPtr[i], -1.0f, 1.0f);
+            float s = inputPtr[i];
+            if (!std::isfinite(s)) s = 0.0f;
+            float val = std::clamp(s, -1.0f, 1.0f);
             int32_t pcmVal = static_cast<int32_t>(val * 32767.0f);
             pcmBuffer_[i] = static_cast<int16_t>(std::clamp(pcmVal, -32768, 32767));
         }
@@ -303,7 +305,10 @@ public:
 
         std::memcpy(pData, pcmBuffer_.data(), byteCount);
         mediaBuffer->Unlock();
-        mediaBuffer->SetCurrentLength(byteCount);
+        hr = mediaBuffer->SetCurrentLength(byteCount);
+        if (FAILED(hr)) {
+            return false;
+        }
 
         ComPtr<IMFSample> sample;
         hr = MFCreateSample(&sample);
@@ -311,10 +316,15 @@ public:
             return false;
         }
 
-        sample->AddBuffer(mediaBuffer.Get());
+        hr = sample->AddBuffer(mediaBuffer.Get());
+        if (FAILED(hr)) {
+            return false;
+        }
 
-        LONGLONG sampleTimeHns = (static_cast<LONGLONG>(totalFramesWritten_) * 10000000LL) / encoderSampleRate_;
-        LONGLONG durationHns = (static_cast<LONGLONG>(framesToWrite) * 10000000LL) / encoderSampleRate_;
+        uint32_t encRate = (encoderSampleRate_ > 0) ? encoderSampleRate_ : sampleRate_;
+        if (encRate == 0) encRate = 48000;
+        LONGLONG sampleTimeHns = (static_cast<LONGLONG>(totalFramesWritten_) * 10000000LL) / encRate;
+        LONGLONG durationHns = (static_cast<LONGLONG>(framesToWrite) * 10000000LL) / encRate;
 
         sample->SetSampleTime(sampleTimeHns);
         sample->SetSampleDuration(durationHns);
@@ -332,11 +342,13 @@ public:
         bool ok = true;
         if (format_ == NativeContainerFormat::WAV) {
             wavWriter_.close();
-        } else if (sinkWriter_ && isOpen_) {
-            HRESULT hr = sinkWriter_->Finalize();
-            if (FAILED(hr)) {
-                std::wcerr << L"[MfAudioWriter] Finalize failed (HRESULT=0x" << std::hex << hr << std::dec << L")\n";
-                ok = false;
+        } else if (sinkWriter_) {
+            if (isOpen_) {
+                HRESULT hr = sinkWriter_->Finalize();
+                if (FAILED(hr)) {
+                    std::wcerr << L"[MfAudioWriter] Finalize failed (HRESULT=0x" << std::hex << hr << std::dec << L")\n";
+                    ok = false;
+                }
             }
             sinkWriter_.Reset();
         }
@@ -364,13 +376,15 @@ public:
             return false;
         }
         GUID subType = (format == NativeContainerFormat::AAC) ? MFAudioFormat_AAC : MFAudioFormat_MP3;
-        ComPtr<IMFCollection> pCollection;
         bool available = false;
-        hr = MFTranscodeGetAudioOutputAvailableTypes(subType, MFT_ENUM_FLAG_ALL, nullptr, &pCollection);
-        if (SUCCEEDED(hr) && pCollection) {
-            DWORD count = 0;
-            if (SUCCEEDED(pCollection->GetElementCount(&count)) && count > 0) {
-                available = true;
+        {
+            ComPtr<IMFCollection> pCollection;
+            hr = MFTranscodeGetAudioOutputAvailableTypes(subType, MFT_ENUM_FLAG_ALL, nullptr, &pCollection);
+            if (SUCCEEDED(hr) && pCollection) {
+                DWORD count = 0;
+                if (SUCCEEDED(pCollection->GetElementCount(&count)) && count > 0) {
+                    available = true;
+                }
             }
         }
         MFShutdown();
@@ -455,7 +469,7 @@ public:
             }
         }
 
-        if (!foundFmt || !foundData || channels == 0 || sampleRate == 0) {
+        if (!foundFmt || !foundData || (channels != 1 && channels != 2) || sampleRate == 0) {
             std::fclose(f);
             std::wcerr << L"[MfAudioWriter] Missing fmt/data chunk in WAV: " << wavPath << L"\n";
             return false;

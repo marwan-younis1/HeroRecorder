@@ -287,13 +287,13 @@ std::wstring extract_filename_from_url(const std::wstring& url) {
     std::wstring name = (slash != std::wstring::npos) ? clean.substr(slash + 1) : clean;
     std::wstring safe;
     for (wchar_t ch : name) {
-        if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
+        if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
             ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
             continue;
         }
         safe.push_back(ch);
     }
-    if (safe.empty()) safe = L"HeroRecorder_Update.bin";
+    if (safe.empty() || safe == L"." || safe == L"..") safe = L"HeroRecorder_Update.bin";
     return safe;
 }
 
@@ -301,28 +301,31 @@ std::wstring extract_filename_from_url(const std::wstring& url) {
 
 bool parse_semver(const std::wstring& text, SemVer& out) noexcept {
     out = SemVer{};
-    std::wstring trimmed = trim_ws(text);
-    if (trimmed.empty()) return false;
+    size_t b = 0;
+    size_t e = text.size();
+    while (b < e && std::iswspace(text[b])) ++b;
+    while (e > b && std::iswspace(text[e - 1])) --e;
+    if (b >= e) return false;
 
     int parts[3]{0, 0, 0};
     int partIdx = 0;
-    size_t i = 0;
+    size_t i = b;
     while (partIdx < 3) {
-        if (i >= trimmed.size() || !std::iswdigit(trimmed[i])) return false;
+        if (i >= e || !std::iswdigit(text[i])) return false;
         int64_t val = 0;
-        while (i < trimmed.size() && std::iswdigit(trimmed[i])) {
-            val = val * 10 + (trimmed[i] - L'0');
+        while (i < e && std::iswdigit(text[i])) {
+            val = val * 10 + (text[i] - L'0');
             if (val > 999999) return false;
             ++i;
         }
         parts[partIdx] = static_cast<int>(val);
         ++partIdx;
         if (partIdx < 3) {
-            if (i >= trimmed.size() || trimmed[i] != L'.') return false;
+            if (i >= e || text[i] != L'.') return false;
             ++i;
         }
     }
-    if (i != trimmed.size()) return false;
+    if (i != e) return false;
 
     out.major = parts[0];
     out.minor = parts[1];
@@ -508,6 +511,8 @@ bool compute_file_sha256(const std::wstring& filePath, std::wstring& outLowerHex
                     ok = true;
                 }
             }
+            BCryptDestroyHash(hHash);
+            hHash = nullptr;
         }
     }
 
@@ -570,7 +575,9 @@ UpdateCheckResult check_for_updates(const std::wstring& manifestUrl,
 
     // Disable cookies and automatic redirects (no redirects past raw.githubusercontent.com).
     DWORD disableFlags = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-    WinHttpSetOption(hRequest.h, WINHTTP_OPTION_DISABLE_FEATURE, &disableFlags, sizeof(disableFlags));
+    if (!WinHttpSetOption(hRequest.h, WINHTTP_OPTION_DISABLE_FEATURE, &disableFlags, sizeof(disableFlags))) {
+        return failure;
+    }
 
     if (!WinHttpSendRequest(hRequest.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -593,7 +600,7 @@ UpdateCheckResult check_for_updates(const std::wstring& manifestUrl,
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hRequest.h, &avail)) return failure;
         if (avail == 0) break;
-        if (body.size() + avail > kMaxManifestBytes) return failure;
+        if (avail > kMaxManifestBytes - body.size()) return failure;
         size_t oldSz = body.size();
         body.resize(oldSz + avail);
         DWORD readBytes = 0;
@@ -655,11 +662,17 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     }
 
     DWORD disableCookies = WINHTTP_DISABLE_COOKIES;
-    WinHttpSetOption(hRequest.h, WINHTTP_OPTION_DISABLE_FEATURE, &disableCookies, sizeof(disableCookies));
+    if (!WinHttpSetOption(hRequest.h, WINHTTP_OPTION_DISABLE_FEATURE, &disableCookies, sizeof(disableCookies))) {
+        res.message = L"Download failed.";
+        return res;
+    }
 
     // Allow HTTPS-only redirects (GitHub release assets redirect to objects.githubusercontent.com).
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(hRequest.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    if (!WinHttpSetOption(hRequest.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+        res.message = L"Download failed.";
+        return res;
+    }
 
     if (!WinHttpSendRequest(hRequest.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -719,7 +732,9 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     }
 
     outFile.flush();
+    if (!outFile.good()) ioOk = false;
     outFile.close();
+    if (outFile.fail()) ioOk = false;
 
     if (!ioOk || downloaded == 0) {
         DeleteFileW(res.savedPath.c_str());

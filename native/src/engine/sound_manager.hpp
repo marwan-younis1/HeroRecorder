@@ -358,6 +358,7 @@ public:
 
     void speak_throttled(const std::wstring& text, HWND hWnd = nullptr, int minIntervalMs = 150) {
         if (text.empty()) return;
+        minIntervalMs = std::max(1, minIntervalMs);
         auto now = std::chrono::steady_clock::now();
         if (deduper_.is_duplicate(text, now)) return;
         auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastThrottledSpeakTime_).count();
@@ -370,6 +371,12 @@ public:
         pendingThrottledHwnd_ = hWnd;
         if (throttleTimerId_ == 0) {
             throttleTimerId_ = SetTimer(nullptr, 0, static_cast<UINT>(minIntervalMs), ThrottledSpeakTimerProc);
+            if (throttleTimerId_ == 0) {
+                pendingThrottledText_.clear();
+                pendingThrottledHwnd_ = nullptr;
+                lastThrottledSpeakTime_ = now;
+                speak(text, hWnd);
+            }
         }
     }
 
@@ -405,7 +412,9 @@ public:
         }
 
         // 2. UIA Notification Event for Narrator, JAWS, and modern screen readers
-        HWND targetWnd = hWnd ? hWnd : hLiveRegionWnd_;
+        HWND targetWnd = (hWnd && IsWindow(hWnd))
+            ? hWnd
+            : ((hLiveRegionWnd_ && IsWindow(hLiveRegionWnd_)) ? hLiveRegionWnd_ : nullptr);
         if (targetWnd && uiaHostProviderFromHwnd_ && uiaRaiseNotificationEvent_) {
             IRawElementProviderSimple* pProvider = nullptr;
             if (SUCCEEDED(uiaHostProviderFromHwnd_(targetWnd, &pProvider)) && pProvider) {
@@ -440,10 +449,9 @@ private:
     }
 
     void ensure_acc_prop_services() {
-        if (!accPropServices_) {
-            CoCreateInstance(kClsidAccPropServices, nullptr, CLSCTX_INPROC_SERVER,
-                             IID_PPV_ARGS(accPropServices_.GetAddressOf()));
-        }
+        if (!initialized_ || accPropServices_) return;
+        CoCreateInstance(kClsidAccPropServices, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(accPropServices_.GetAddressOf()));
     }
 
     static constexpr GUID kClsidAccPropServices = {
@@ -484,12 +492,11 @@ private:
 
     static VOID CALLBACK ThrottledSpeakTimerProc(HWND /*hwnd*/, UINT /*msg*/, UINT_PTR idEvent, DWORD /*dwTime*/) {
         auto& mgr = AccessibilityManager::instance();
-        if (mgr.throttleTimerId_ != 0) {
-            KillTimer(nullptr, mgr.throttleTimerId_);
-            mgr.throttleTimerId_ = 0;
-        } else {
-            KillTimer(nullptr, idEvent);
+        KillTimer(nullptr, idEvent);
+        if (idEvent != mgr.throttleTimerId_) {
+            return;
         }
+        mgr.throttleTimerId_ = 0;
         if (!mgr.pendingThrottledText_.empty()) {
             std::wstring text = std::move(mgr.pendingThrottledText_);
             HWND target = mgr.pendingThrottledHwnd_;

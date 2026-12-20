@@ -15,6 +15,8 @@ public:
     }
 
     void reset(float cutoffHz = 80.0f, float sampleRate = 48000.0f) {
+        sampleRate = std::max(sampleRate, 8000.0f);
+        cutoffHz = std::clamp(cutoffHz, 1.0f, sampleRate * 0.45f);
         constexpr float kPi = 3.14159265358979323846f;
         float omega = 2.0f * kPi * cutoffHz / sampleRate;
         float sn = std::sin(omega);

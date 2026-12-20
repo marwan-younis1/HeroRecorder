@@ -164,15 +164,20 @@ private:
     std::thread stopWorkerThread_;
     std::shared_ptr<StopWorkerCompletion> stopWorkerCompletion_;
 
-    // Updater background state (aliveFlag_ guards detached workers on shutdown)
+    // Updater background state (shared_ptr ensures detached workers never touch destroyed AppWindow)
+    struct UpdaterSharedState {
+        std::mutex mtx;
+        bool alive{true};
+        HWND hwnd{nullptr};
+        bool updateCheckRunning{false};
+        bool updateDownloadRunning{false};
+        UpdateCheckResult lastUpdateResult;
+        bool lastUpdateWasManual{false};
+        UpdateDownloadResult lastDownloadResult;
+        bool lastDownloadWasInstaller{false};
+    };
+    std::shared_ptr<UpdaterSharedState> updaterState_{std::make_shared<UpdaterSharedState>()};
     std::shared_ptr<std::atomic<bool>> aliveFlag_{std::make_shared<std::atomic<bool>>(true)};
-    std::atomic<bool> updateCheckRunning_{false};
-    std::atomic<bool> updateDownloadRunning_{false};
-    std::mutex updateResultMutex_;
-    UpdateCheckResult lastUpdateResult_;
-    bool lastUpdateWasManual_{false};
-    UpdateDownloadResult lastDownloadResult_;
-    bool lastDownloadWasInstaller_{false};
     bool hasPendingUpdate_{false};
     bool pendingUpdateRequired_{false};
     UpdateManifest pendingUpdate_;
@@ -196,7 +201,8 @@ private:
     int countdownValue_{0};
     bool isCountingDown_{false};
     std::chrono::steady_clock::time_point lastCountdownTick_{};
-    bool isPreviewing_{false};
+    std::atomic<bool> isPreviewing_{false};
+    bool isStopping_{false};
     bool isShuttingDown_{false};
     int previewSecondsLeft_{0};
     int recSeconds_{0};

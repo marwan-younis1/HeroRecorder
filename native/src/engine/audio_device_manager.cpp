@@ -57,10 +57,19 @@ public:
 
     // IMMNotificationClient methods
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR pwstrDeviceId) override {
-        (void)role;
-        std::lock_guard<std::mutex> lock(clientMutex_);
-        if (manager_ && (role == eConsole || role == eMultimedia)) {
-            manager_->on_default_device_changed(flow, role, pwstrDeviceId);
+        if (role != eConsole && role != eMultimedia) {
+            return S_OK;
+        }
+        AudioDeviceManager::DeviceChangeCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(clientMutex_);
+            if (manager_) {
+                cb = manager_->get_device_change_callback_copy();
+            }
+        }
+        if (cb) {
+            bool isCapture = (flow == eCapture);
+            cb(isCapture, pwstrDeviceId ? std::wstring(pwstrDeviceId) : std::wstring());
         }
         return S_OK;
     }
@@ -131,6 +140,11 @@ void AudioDeviceManager::shutdown() {
 void AudioDeviceManager::set_device_change_callback(DeviceChangeCallback callback) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     changeCallback_ = std::move(callback);
+}
+
+AudioDeviceManager::DeviceChangeCallback AudioDeviceManager::get_device_change_callback_copy() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return changeCallback_;
 }
 
 void AudioDeviceManager::on_default_device_changed(EDataFlow flow, ERole role, LPCWSTR pwstrDeviceId) {
@@ -280,7 +294,15 @@ AudioDevice AudioDeviceManager::get_device_by_id(const std::wstring& idOrName, b
         HRESULT hr = enumerator_->GetDevice(idOrName.c_str(), endpoint.GetAddressOf());
         if (SUCCEEDED(hr) && endpoint) {
             DWORD devState = 0;
-            if (SUCCEEDED(endpoint->GetState(&devState)) && devState == DEVICE_STATE_ACTIVE) {
+            bool flowMatches = true;
+            ComPtr<IMMEndpoint> mmEp;
+            if (SUCCEEDED(endpoint.As(&mmEp)) && mmEp) {
+                EDataFlow epFlow = eRender;
+                if (SUCCEEDED(mmEp->GetDataFlow(&epFlow))) {
+                    flowMatches = ((epFlow == eCapture) == isCapture);
+                }
+            }
+            if (flowMatches && SUCCEEDED(endpoint->GetState(&devState)) && devState == DEVICE_STATE_ACTIVE) {
                 return create_device_info(endpoint.Get(), isCapture, defaultId);
             }
             endpoint.Reset();

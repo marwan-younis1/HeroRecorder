@@ -88,18 +88,20 @@ public:
                 pGraph_.As(&pAudio_);
                 pGraph_.As(&pEvent_);
 
-                if (pSeeking_) {
-                    LONGLONG durUnits = 0;
-                    if (SUCCEEDED(pSeeking_->GetDuration(&durUnits)) && durUnits > 0) {
-                        durationMs_ = static_cast<int>(durUnits / 10000); // 100ns units to ms
+                if (pControl_) {
+                    if (pSeeking_) {
+                        LONGLONG durUnits = 0;
+                        if (SUCCEEDED(pSeeking_->GetDuration(&durUnits)) && durUnits > 0) {
+                            durationMs_ = static_cast<int>(durUnits / 10000); // 100ns units to ms
+                        }
                     }
+                    isOpen_ = true;
+                    state_ = PlayerState::Stopped;
+                    useDShow_ = true;
+                    apply_volume_internal(volume_);
+                    apply_speed_internal(speed_);
+                    return true;
                 }
-                isOpen_ = true;
-                state_ = PlayerState::Stopped;
-                useDShow_ = true;
-                apply_volume_internal(volume_);
-                apply_speed_internal(speed_);
-                return true;
             }
         }
 
@@ -259,12 +261,18 @@ public:
             }
             if (pControl_) {
                 OAFilterState st = State_Stopped;
-                if (SUCCEEDED(pControl_->GetState(0, &st))) {
-                    if (st != State_Running) {
+                HRESULT hrState = pControl_->GetState(0, &st);
+                if (hrState == S_OK) {
+                    if (st == State_Running) {
+                        const_cast<NativeMediaPlayer*>(this)->state_ = PlayerState::Playing;
+                        return true;
+                    } else if (st == State_Paused) {
+                        const_cast<NativeMediaPlayer*>(this)->state_ = PlayerState::Paused;
+                        return false;
+                    } else {
                         const_cast<NativeMediaPlayer*>(this)->state_ = PlayerState::Stopped;
                         return false;
                     }
-                    return true;
                 }
             }
             return (state_ == PlayerState::Playing);

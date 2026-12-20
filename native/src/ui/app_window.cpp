@@ -263,35 +263,44 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     sync_ui_from_settings();
     register_hotkeys();
 
-    deviceManager_.set_device_change_callback([this](bool isCapture, const std::wstring& newDefaultId) {
+    if (updaterState_) {
+        std::lock_guard<std::mutex> lock(updaterState_->mtx);
+        updaterState_->hwnd = hWnd_;
+    }
+
+    auto alive = aliveFlag_;
+    HWND hwndLocal = hWnd_;
+    deviceManager_.set_device_change_callback([alive, hwndLocal](bool isCapture, const std::wstring& newDefaultId) {
         (void)newDefaultId;
-        if (hWnd_) {
-            PostMessageW(hWnd_, WM_APP_DEVICE_CHANGED, isCapture ? 1 : 0, 0);
+        if (alive->load(std::memory_order_acquire) && hwndLocal && IsWindow(hwndLocal)) {
+            PostMessageW(hwndLocal, WM_APP_DEVICE_CHANGED, isCapture ? 1 : 0, 0);
         }
     });
 
-    pipeline_.set_state_callback([this](EngineState state, const std::wstring& msg) {
+    pipeline_.set_state_callback([this, alive, hwndLocal](EngineState state, const std::wstring& msg) {
+        if (!alive->load(std::memory_order_acquire)) return;
         if (state == EngineState::Error || state == EngineState::Stopping) {
             {
                 std::lock_guard<std::mutex> lock(stateEventsMutex_);
                 pendingStateEvents_.emplace_back(state, msg);
             }
-            if (hWnd_) {
-                PostMessageW(hWnd_, WM_APP_PIPELINE_STATE, 0, 0);
+            if (hwndLocal && IsWindow(hwndLocal)) {
+                PostMessageW(hwndLocal, WM_APP_PIPELINE_STATE, 0, 0);
             }
         }
     });
 
-    pipeline_.set_finished_callback([this](const std::wstring& outPath) {
+    pipeline_.set_finished_callback([this, alive, hwndLocal](const std::wstring& outPath) {
+        if (!alive->load(std::memory_order_acquire)) return;
         {
             std::lock_guard<std::mutex> lock(lastFinishedPathMutex_);
             lastFinishedPath_ = outPath;
         }
-        if (hWnd_) {
-            if (isPreviewing_) {
-                PostMessageW(hWnd_, WM_APP_PREVIEW_FINISHED, 0, 0);
+        if (hwndLocal && IsWindow(hwndLocal)) {
+            if (isPreviewing_.load(std::memory_order_acquire)) {
+                PostMessageW(hwndLocal, WM_APP_PREVIEW_FINISHED, 0, 0);
             } else {
-                PostMessageW(hWnd_, WM_APP_RECORDING_FINISHED, 0, 0);
+                PostMessageW(hwndLocal, WM_APP_RECORDING_FINISHED, 0, 0);
             }
         }
     });
@@ -406,6 +415,9 @@ int AppWindow::run() {
                             continue;
                         } else if (id == IDC_BTN_REFRESH_DEV) {
                             refresh_devices();
+                            if (settings_.captureScope == L"apps") {
+                                refresh_capture_apps_list();
+                            }
                             AccessibilityManager::instance().speak(L"Audio devices refreshed", hWnd_);
                             continue;
                         }
@@ -606,6 +618,10 @@ static LRESULT CALLBACK SeekbarSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return 0;
         }
         break;
+    }
+    case WM_CAPTURECHANGED: {
+        app->set_user_dragging_seek(false);
+        return 0;
     }
     case WM_KEYDOWN: {
         int curPos = (int)SendMessageW(hWnd, TBM_GETPOS, 0, 0);
@@ -1203,11 +1219,17 @@ void AppWindow::unregister_hotkeys() {
 void AppWindow::shutdown_subsystems() {
     if (isShuttingDown_) return;
     isShuttingDown_ = true;
+    isStopping_ = false;
     if (aliveFlag_) {
         aliveFlag_->store(false, std::memory_order_release);
     }
+    if (updaterState_) {
+        std::lock_guard<std::mutex> lock(updaterState_->mtx);
+        updaterState_->alive = false;
+        updaterState_->hwnd = nullptr;
+    }
     isCountingDown_ = false;
-    isPreviewing_ = false;
+    isPreviewing_.store(false, std::memory_order_release);
     if (hWnd_) {
         KillTimer(hWnd_, kTimerId);
         KillTimer(hWnd_, kPreStartTimerId);
@@ -1367,13 +1389,16 @@ void AppWindow::on_pause_clicked() {
 }
 
 void AppWindow::on_stop_clicked() {
+    if (isStopping_) return;
+    isStopping_ = true;
     set_status(L"FINALIZING...", L"Stopping recording");
     HWND curFocus = GetFocus();
     if (curFocus == hBtnRecord_ || curFocus == hBtnPause_) {
         SetFocus(hWnd_);
     }
     ShowWindow(hBtnPause_, SW_HIDE);
-    SetWindowPos(hBtnRecord_, nullptr, 190, 458, 750, 44, SWP_NOZORDER);
+    int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
+    SetWindowPos(hBtnRecord_, nullptr, 190, btnY, 750, 44, SWP_NOZORDER);
     EnableWindow(hBtnRecord_, FALSE);
     set_button_label(hBtnRecord_, L"Stopping...");
     InvalidateRect(hBtnRecord_, nullptr, TRUE);
@@ -1433,13 +1458,14 @@ void AppWindow::start_preview() {
     previewSettings.countdownSeconds = 0;
     previewSettings.playBeeps = false;
 
+    isPreviewing_.store(true, std::memory_order_release);
     if (!pipeline_.start_recording(previewSettings)) {
+        isPreviewing_.store(false, std::memory_order_release);
         set_status(L"ERROR", L"Unable to start preview");
         SetFocus(hBtnPreview_);
         return;
     }
 
-    isPreviewing_ = true;
     previewSecondsLeft_ = 3;
 
     EnableWindow(hBtnPreview_, TRUE);
@@ -1468,6 +1494,10 @@ void AppWindow::stop_preview() {
 }
 
 void AppWindow::on_settings_clicked(int initialTab) {
+    if (pipeline_.is_recording() || pipeline_.is_paused() || isPreviewing_ || isCountingDown_) {
+        AccessibilityManager::instance().speak(L"Recording in progress.", hWnd_);
+        return;
+    }
     HWND hPrevFocus = GetFocus();
     if (SettingsDialog::show(hWnd_, settings_, initialTab)) {
         sync_ui_from_settings();
@@ -1736,7 +1766,8 @@ void AppWindow::on_show_in_folder() {
     if (fileName.empty()) return;
     std::wstring fullPath = (settings_.savePath.empty() ? AppSettings::get_default_save_path() : settings_.savePath) + L"\\" + fileName;
 
-    if (!fs::exists(fullPath)) return;
+    std::error_code ec;
+    if (!fs::exists(fullPath, ec) || ec) return;
 
     std::wstring params = L"/select,\"" + fullPath + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWDEFAULT);
@@ -1751,7 +1782,8 @@ void AppWindow::on_share_selected() {
     if (fileName.empty()) return;
     std::wstring fullPath = (settings_.savePath.empty() ? AppSettings::get_default_save_path() : settings_.savePath) + L"\\" + fileName;
 
-    if (!fs::exists(fullPath)) return;
+    std::error_code shareEc;
+    if (!fs::exists(fullPath, shareEc) || shareEc) return;
 
     // Trigger Windows Native Share Dialog (Windows 10 / 11 Share UI)
     try {
@@ -1808,6 +1840,10 @@ void AppWindow::on_share_selected() {
                 if (SUCCEEDED(hrShow)) {
                     AccessibilityManager::instance().speak(L"Windows share dialog opened", hWnd_);
                     return;
+                }
+                if (ctx->dtm && ctx->token.value != 0) {
+                    ctx->dtm.DataRequested(ctx->token);
+                    ctx->token = {};
                 }
             }
         }
@@ -1886,7 +1922,8 @@ void AppWindow::copy_selected_recording_file() {
     if (fileName.empty()) return;
     std::wstring fullPath = (settings_.savePath.empty() ? AppSettings::get_default_save_path() : settings_.savePath) + L"\\" + fileName;
 
-    if (!fs::exists(fullPath)) return;
+    std::error_code copyEc;
+    if (!fs::exists(fullPath, copyEc) || copyEc) return;
 
     if (OpenClipboard(hWnd_)) {
         EmptyClipboard();
@@ -1910,7 +1947,11 @@ void AppWindow::copy_selected_recording_file() {
                 pFileList[pathLen + 1] = L'\0';
 
                 GlobalUnlock(hGlobal);
-                SetClipboardData(CF_HDROP, hGlobal);
+                if (!SetClipboardData(CF_HDROP, hGlobal)) {
+                    GlobalFree(hGlobal);
+                }
+            } else {
+                GlobalFree(hGlobal);
             }
         }
 
@@ -1923,7 +1964,11 @@ void AppWindow::copy_selected_recording_file() {
                 if (pEffect) {
                     *pEffect = DROPEFFECT_COPY;
                     GlobalUnlock(hDropEffect);
-                    SetClipboardData(cfDropEffect, hDropEffect);
+                    if (!SetClipboardData(cfDropEffect, hDropEffect)) {
+                        GlobalFree(hDropEffect);
+                    }
+                } else {
+                    GlobalFree(hDropEffect);
                 }
             }
         }
@@ -2159,7 +2204,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         case IDC_BTN_PLAY:
-            on_play_selected();
+            on_play_pause_clicked();
             return 0;
         case IDC_BTN_STOP_AUDIO:
             on_stop_playback();
@@ -2195,6 +2240,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_APP_PIPELINE_STATE: {
+        if (isShuttingDown_) return 0;
         std::deque<std::pair<EngineState, std::wstring>> events;
         {
             std::lock_guard<std::mutex> lock(stateEventsMutex_);
@@ -2251,7 +2297,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         settings_.captureApps.clear();
                         for (const auto& r : captureAppRows_) {
                             if (r.checked && settings_.captureApps.size() < kMaxPerAppClients) {
-                                std::wstring entry = !r.exePath.empty() ? r.exePath : r.exeName;
+                                std::wstring entry = !r.exePath.empty() ? r.exePath : (!r.exeName.empty() ? r.exeName : (r.processId != 0 ? std::to_wstring(r.processId) : L""));
                                 if (!entry.empty()) settings_.captureApps.push_back(std::move(entry));
                             }
                         }
@@ -2276,6 +2322,8 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_APP_RECORDING_FINISHED: {
+        if (isShuttingDown_) return 0;
+        isStopping_ = false;
         EnableWindow(hBtnRecord_, TRUE);
         set_button_label(hBtnRecord_, L"S&tart");
         int btnY = 458 + (isCaptureAppsExpanded_ ? 104 : 0);
@@ -2343,6 +2391,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_APP_PREVIEW_FINISHED: {
+        if (isShuttingDown_) return 0;
         stop_preview();
         std::wstring finishedPath;
         {
@@ -2365,6 +2414,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_APP_DEVICE_CHANGED: {
+        if (isShuttingDown_) return 0;
         refresh_devices();
         return 0;
     }
@@ -2374,9 +2424,9 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         UpdateCheckResult res;
         bool wasManual = false;
         {
-            std::lock_guard<std::mutex> lock(updateResultMutex_);
-            res = lastUpdateResult_;
-            wasManual = lastUpdateWasManual_;
+            std::lock_guard<std::mutex> lock(updaterState_->mtx);
+            res = updaterState_->lastUpdateResult;
+            wasManual = updaterState_->lastUpdateWasManual;
         }
         if (!wasManual) {
             if ((res.status == UpdateCheckStatus::UpdateAvailable ||
@@ -2425,9 +2475,9 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         UpdateDownloadResult dlRes;
         bool wasInstaller = false;
         {
-            std::lock_guard<std::mutex> lock(updateResultMutex_);
-            dlRes = lastDownloadResult_;
-            wasInstaller = lastDownloadWasInstaller_;
+            std::lock_guard<std::mutex> lock(updaterState_->mtx);
+            dlRes = updaterState_->lastDownloadResult;
+            wasInstaller = updaterState_->lastDownloadWasInstaller;
         }
         AccessibilityManager::instance().speak(dlRes.message, hWnd_);
         if (dlRes.ok) {
@@ -2729,10 +2779,11 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_QUERYENDSESSION: {
         isCountingDown_ = false;
-        isPreviewing_ = false;
+        isPreviewing_.store(false, std::memory_order_release);
         KillTimer(hWnd, kPreStartTimerId);
         KillTimer(hWnd, kPreResumeTimerId);
         KillTimer(hWnd, kPreviewTimerId);
+        bool stopWorkerDetached = false;
         if (stopWorkerThread_.joinable()) {
             auto comp = stopWorkerCompletion_;
             bool finished = false;
@@ -2746,9 +2797,12 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 stopWorkerThread_.join();
             } else {
                 stopWorkerThread_.detach();
+                stopWorkerDetached = true;
             }
         }
-        pipeline_.finalize_sync_with_timeout(std::chrono::milliseconds(3000));
+        if (!stopWorkerDetached) {
+            pipeline_.finalize_sync_with_timeout(std::chrono::milliseconds(3000));
+        }
         sync_settings_from_ui();
         return TRUE;
     }
@@ -2823,13 +2877,58 @@ void AppWindow::on_adjust_mic_volume(int delta) {
     settings_.save();
 }
 
+namespace {
+
+struct ModalChoiceState {
+    bool running{true};
+    int choice{IDCANCEL};
+};
+
+LRESULT CALLBACK ModalChoiceSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                         UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* st = reinterpret_cast<ModalChoiceState*>(dwRefData);
+    if (st) {
+        if (uMsg == WM_CLOSE) {
+            st->choice = IDCANCEL;
+            st->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+        if (uMsg == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
+            st->choice = LOWORD(wParam);
+            st->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, ModalChoiceSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+std::wstring get_user_downloads_folder(const std::wstring& fallbackDir) {
+    PWSTR knownPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &knownPath)) && knownPath) {
+        std::wstring result(knownPath);
+        CoTaskMemFree(knownPath);
+        if (!result.empty()) return result;
+    }
+    return fallbackDir;
+}
+
+} // namespace
+
 void AppWindow::show_shortcuts_help_dialog() {
     HWND hPrevFocus = GetFocus();
+    ModalChoiceState state;
     HWND hHelpDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"HeroRecorder 3.0.0 - Keyboard Shortcuts",
                                     WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
                                     CW_USEDEFAULT, CW_USEDEFAULT, 560, 440,
                                     hWnd_, nullptr, hInstance_, nullptr);
     if (!hHelpDlg) return;
+
+    SetWindowSubclass(hHelpDlg, ModalChoiceSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
 
     const wchar_t* helpText =
         L"HeroRecorder 3.0.0 - Keyboard Shortcuts\r\n\r\n"
@@ -2873,14 +2972,15 @@ void AppWindow::show_shortcuts_help_dialog() {
     SetFocus(hEdit);
 
     MSG msg{};
-    bool running = true;
-    while (running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
-            running = false;
+    while (state.running) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
             break;
         }
-        if (msg.message == WM_COMMAND && LOWORD(msg.wParam) == IDCANCEL) {
-            running = false;
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+            state.running = false;
             break;
         }
         if (!IsDialogMessageW(hHelpDlg, &msg)) {
@@ -2898,66 +2998,27 @@ void AppWindow::show_shortcuts_help_dialog() {
     }
 }
 
-namespace {
-
-struct ModalChoiceState {
-    bool running{true};
-    int choice{IDCANCEL};
-};
-
-LRESULT CALLBACK ModalChoiceSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
-                                         UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
-    auto* st = reinterpret_cast<ModalChoiceState*>(dwRefData);
-    if (st) {
-        if (uMsg == WM_CLOSE) {
-            st->choice = IDCANCEL;
-            st->running = false;
-            PostMessageW(hWnd, WM_NULL, 0, 0);
-            return 0;
-        }
-        if (uMsg == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
-            st->choice = LOWORD(wParam);
-            st->running = false;
-            PostMessageW(hWnd, WM_NULL, 0, 0);
-            return 0;
-        }
-    }
-    if (uMsg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hWnd, ModalChoiceSubclassProc, uIdSubclass);
-    }
-    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
-}
-
-std::wstring get_user_downloads_folder(const std::wstring& fallbackDir) {
-    PWSTR knownPath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &knownPath)) && knownPath) {
-        std::wstring result(knownPath);
-        CoTaskMemFree(knownPath);
-        if (!result.empty()) return result;
-    }
-    return fallbackDir;
-}
-
-} // namespace
-
 void AppWindow::start_update_check(bool isManual) {
     if (isShuttingDown_) return;
     if (!isManual) {
         if (autoUpdateChecked_) return;
         autoUpdateChecked_ = true;
     }
-    if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) {
+    if (pipeline_.state() != EngineState::Idle || isPreviewing_.load(std::memory_order_acquire) || isCountingDown_) {
         if (isManual) {
             AccessibilityManager::instance().speak(L"Recording in progress.", hWnd_);
         }
         return;
     }
-    bool expected = false;
-    if (!updateCheckRunning_.compare_exchange_strong(expected, true)) {
-        if (isManual) {
-            AccessibilityManager::instance().speak(L"Update check already in progress.", hWnd_);
+    {
+        std::lock_guard<std::mutex> lock(updaterState_->mtx);
+        if (updaterState_->updateCheckRunning) {
+            if (isManual) {
+                AccessibilityManager::instance().speak(L"Update check already in progress.", hWnd_);
+            }
+            return;
         }
-        return;
+        updaterState_->updateCheckRunning = true;
     }
 
     if (isManual) {
@@ -2966,21 +3027,22 @@ void AppWindow::start_update_check(bool isManual) {
 
     std::wstring url = settings_.updateManifestUrl;
     std::wstring skipped = settings_.updateSkippedVersion;
-    auto alive = aliveFlag_;
-    HWND hwnd = hWnd_;
+    auto shared = updaterState_;
 
-    std::thread([this, url, skipped, isManual, alive, hwnd]() {
+    std::thread([shared, url, skipped, isManual]() {
         UpdateCheckResult res = check_for_updates(url, kAppCurrentVersion, skipped, isManual);
-        if (alive->load(std::memory_order_acquire)) {
-            {
-                std::lock_guard<std::mutex> lock(updateResultMutex_);
-                lastUpdateResult_ = std::move(res);
-                lastUpdateWasManual_ = isManual;
+        HWND targetHwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(shared->mtx);
+            shared->updateCheckRunning = false;
+            if (shared->alive) {
+                shared->lastUpdateResult = std::move(res);
+                shared->lastUpdateWasManual = isManual;
+                targetHwnd = shared->hwnd;
             }
-            updateCheckRunning_.store(false, std::memory_order_release);
-            if (hwnd && IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
-            }
+        }
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
         }
     }).detach();
 }
@@ -3074,7 +3136,13 @@ void AppWindow::show_update_prompt() {
     AccessibilityManager::instance().speak(openSpeech, hDlg);
 
     MSG msg{};
-    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (state.running) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             state.choice = IDCANCEL;
             state.running = false;
@@ -3109,37 +3177,49 @@ void AppWindow::show_update_prompt() {
 
 void AppWindow::start_update_download(const UpdateAsset& asset, bool isInstaller) {
     if (isShuttingDown_) return;
-    bool expected = false;
-    if (!updateDownloadRunning_.compare_exchange_strong(expected, true)) {
-        AccessibilityManager::instance().speak(L"A download is already in progress.", hWnd_);
-        return;
+    {
+        std::lock_guard<std::mutex> lock(updaterState_->mtx);
+        if (updaterState_->updateDownloadRunning) {
+            AccessibilityManager::instance().speak(L"A download is already in progress.", hWnd_);
+            return;
+        }
+        updaterState_->updateDownloadRunning = true;
     }
 
-    std::wstring destFolder = get_user_downloads_folder(settings_.savePath);
+    std::wstring fallbackDir = settings_.savePath.empty()
+        ? AppSettings::get_default_save_path()
+        : settings_.savePath;
+    std::wstring destFolder = get_user_downloads_folder(fallbackDir);
     AccessibilityManager::instance().speak(L"Starting download.", hWnd_);
 
-    auto alive = aliveFlag_;
-    HWND hwnd = hWnd_;
+    auto shared = updaterState_;
 
-    std::thread([this, asset, isInstaller, destFolder, alive, hwnd]() {
+    std::thread([shared, asset, isInstaller, destFolder]() {
         UpdateDownloadResult dlRes = download_update_asset(
             asset, destFolder,
-            [alive, hwnd](int pct) {
-                if (alive->load(std::memory_order_acquire) && hwnd && IsWindow(hwnd)) {
-                    PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOAD_PROGRESS, static_cast<WPARAM>(pct), 0);
+            [shared](int pct) {
+                HWND targetHwnd = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(shared->mtx);
+                    if (shared->alive) targetHwnd = shared->hwnd;
+                }
+                if (targetHwnd && IsWindow(targetHwnd)) {
+                    PostMessageW(targetHwnd, WM_APP_UPDATE_DOWNLOAD_PROGRESS, static_cast<WPARAM>(pct), 0);
                 }
             });
 
-        if (alive->load(std::memory_order_acquire)) {
-            {
-                std::lock_guard<std::mutex> lock(updateResultMutex_);
-                lastDownloadResult_ = std::move(dlRes);
-                lastDownloadWasInstaller_ = isInstaller;
+        HWND targetHwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(shared->mtx);
+            shared->updateDownloadRunning = false;
+            if (shared->alive) {
+                shared->lastDownloadResult = std::move(dlRes);
+                shared->lastDownloadWasInstaller = isInstaller;
+                targetHwnd = shared->hwnd;
             }
-            updateDownloadRunning_.store(false, std::memory_order_release);
-            if (hwnd && IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOAD_DONE, 0, 0);
-            }
+        }
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_UPDATE_DOWNLOAD_DONE, 0, 0);
         }
     }).detach();
 }
@@ -3190,7 +3270,13 @@ void AppWindow::show_download_finished_prompt(const UpdateDownloadResult& res, b
     SetFocus(hBtnFolder);
 
     MSG msg{};
-    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (state.running) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             state.choice = IDCANCEL;
             state.running = false;
