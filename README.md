@@ -30,10 +30,9 @@ the whole program is usable from the keyboard.
 - **Gain, mic boost and a soft limiter.** 0 to 200 percent trackbars for
   microphone and system volume, 0 to 30 dB microphone boost, and a tanh-based
   soft limiter.
-- **AI denoise.** Neural voice noise suppression with adjustable strength, and
-  an automatic fallback to a built-in noise gate when the denoise DLL is not
-  present. See [Licence and third-party code](#licence-and-third-party-code):
-  the DLL is not distributed with this repository.
+- **AI denoise.** Neural voice noise suppression with adjustable strength,
+  built on Xiph.Org's RNNoise, with a built-in noise gate as the fallback when
+  RNNoise is unavailable.
 - **Recordings library.** A built-in panel with seekbar, volume, playback rate
   from 0.5x to 2.0x, reveal in Explorer, copy and Windows share.
 - **Device hotplug.** Device lists follow plugging, unplugging and default
@@ -136,18 +135,18 @@ handling, and a live dual-stream recording:
 HeroRecorder's own source is Copyright (c) 2026 Marwan Younis, licensed under
 the MIT License, see [LICENSE](LICENSE).
 
-HeroRecorder's denoise stage is built on Xiph.Org's RNNoise, which is
-BSD-3-Clause. The program loads it from a separate `rnnoise_stereo.dll`, a
-prebuilt win-rnnoise VST2 plugin. That plugin is **not** distributed here,
-because its redistribution terms are not settled: the win-rnnoise plugin is
-GPLv3, and VST2 builds also carry Steinberg VST2 SDK terms that have not been
-confirmed. Shipping it inside an MIT-licensed program, or inside a release
-asset, would misstate what a user is allowed to do with it.
+The denoise stage is built on Xiph.Org's RNNoise, which is BSD-3-Clause. Its
+licence is in [third_party/rnnoise/LICENSE](third_party/rnnoise/LICENSE) and
+travels with the code it covers.
 
-Nothing is lost by leaving it out: without the DLL, HeroRecorder falls back to
-its built-in noise gate, says so in the interface, and records normally. If you
-want the neural denoise, build or install win-rnnoise yourself under its own
-licence and put `rnnoise_stereo.dll` next to `HeroRecorder.exe`.
+Earlier builds loaded RNNoise through a prebuilt win-rnnoise VST2 plugin,
+`rnnoise_stereo.dll`. That plugin is **not** distributed in this repository and
+is not shipped in any release: it is GPLv3, and its VST2 build also carries
+Steinberg VST2 SDK terms that have not been confirmed, so bundling it inside an
+MIT-licensed program would misstate what a user may do with it.
+
+If RNNoise is not available at runtime, HeroRecorder falls back to its built-in
+noise gate, says so in the interface, and records normally.
 
 ## Reporting a problem
 
