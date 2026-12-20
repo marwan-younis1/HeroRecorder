@@ -1,0 +1,1356 @@
+#include "settings_dialog.hpp"
+#include "../engine/sound_manager.hpp"
+#include <windowsx.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <sstream>
+#include <iostream>
+#include <vector>
+#include <oleacc.h>
+
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "oleacc.lib")
+
+namespace herorecorder {
+
+namespace {
+
+struct DialogContext {
+    AppSettings* settings{nullptr};
+    HWND hDlg{nullptr};
+    HWND hTab{nullptr};
+    HWND hPageGeneral{nullptr};
+    HWND hPageAudio{nullptr};
+    HWND hPageLibrary{nullptr};
+    HWND hPageHotkeys{nullptr};
+
+    // General Page
+    HWND hEditPath{nullptr};
+    HWND hEditCount{nullptr};
+    HWND hSpinCount{nullptr};
+    HWND hEditPattern{nullptr};
+    HWND hChkAutoLib{nullptr};
+    HWND hChkReveal{nullptr};
+    HWND hChkPromptLib{nullptr};
+    HWND hChkBeeps{nullptr};
+    HWND hChkAnnounceLevel{nullptr};
+
+    // Audio Page
+    HWND hComboFmt{nullptr};
+    HWND hLblBit{nullptr};
+    HWND hComboBit{nullptr};
+    HWND hLblSr{nullptr};
+    HWND hComboSr{nullptr};
+    HWND hChkSep{nullptr};
+    HWND hSliderMicVol{nullptr};
+    HWND hLblMicVolVal{nullptr};
+    HWND hSliderSysVol{nullptr};
+    HWND hLblSysVolVal{nullptr};
+    HWND hChkDenoise{nullptr};
+    HWND hSliderDenoise{nullptr};
+    HWND hLblDenoiseVal{nullptr};
+    HWND hEditBoost{nullptr};
+    HWND hSpinBoost{nullptr};
+    HWND hChkSilence{nullptr};
+    HWND hChkNormalize{nullptr};
+
+    // Library Page
+    HWND hComboRate{nullptr};
+    HWND hChkConfirmDel{nullptr};
+
+    // Shortcuts Page
+    HWND hEditHkRec{nullptr};
+    HWND hEditHkPause{nullptr};
+
+    // Cached GDI resources
+    HFONT hTitleFont{nullptr};
+    HFONT hSubFont{nullptr};
+    HBRUSH hPageBrush{nullptr};
+    HBRUSH hDlgBrush{nullptr};
+
+    std::wstring tempRecKey;
+    std::wstring tempPauseKey;
+    bool saved{false};
+    bool running{true};
+};
+
+constexpr wchar_t kSettingsDlgClassName[] = L"HeroSettingsDlgClass";
+constexpr wchar_t kSettingsPageClassName[] = L"HeroSettingsPageClass";
+
+// Control IDs
+constexpr int IDC_TAB_MAIN          = 3001;
+constexpr int IDC_BTN_SAVE          = 3002;
+constexpr int IDC_BTN_CANCEL        = 3003;
+
+// General Page
+constexpr int IDC_EDIT_PATH         = 3101;
+constexpr int IDC_BTN_BROWSE        = 3102;
+constexpr int IDC_SPIN_COUNT        = 3103;
+constexpr int IDC_EDIT_COUNT        = 3104;
+constexpr int IDC_EDIT_PATTERN      = 3105;
+constexpr int IDC_CHK_AUTO_LIB      = 3106;
+constexpr int IDC_CHK_REVEAL        = 3107;
+constexpr int IDC_CHK_PROMPT_LIB    = 3108;
+constexpr int IDC_CHK_BEEPS         = 3109;
+constexpr int IDC_CHK_ANNOUNCE_LEVEL = 3110;
+
+// Audio Page
+constexpr int IDC_COMBO_FMT         = 3201;
+constexpr int IDC_COMBO_BIT         = 3202;
+constexpr int IDC_CHK_SEP           = 3203;
+constexpr int IDC_CHK_DENOISE       = 3204;
+constexpr int IDC_SLIDER_DENOISE    = 3205;
+constexpr int IDC_CHK_SILENCE       = 3206;
+constexpr int IDC_CHK_NORMALIZE     = 3207;
+constexpr int IDC_EDIT_BOOST        = 3208;
+constexpr int IDC_SPIN_BOOST        = 3209;
+constexpr int IDC_COMBO_SR          = 3210;
+constexpr int IDC_SLIDER_MIC_VOL    = 3211;
+constexpr int IDC_SLIDER_SYS_VOL    = 3212;
+
+std::wstring format_volume_label(int vol) {
+    if (vol > 100) {
+        return std::to_wstring(vol) + L"% (Boost)";
+    }
+    return std::to_wstring(vol) + L"%";
+}
+
+// Library Page
+constexpr int IDC_COMBO_RATE        = 3301;
+constexpr int IDC_CHK_CONFIRM_DEL   = 3302;
+
+// Hotkeys Page
+constexpr int IDC_EDIT_HK_REC       = 3401;
+constexpr int IDC_BTN_SET_REC       = 3402;
+constexpr int IDC_BTN_CLR_REC       = 3403;
+constexpr int IDC_EDIT_HK_PAUSE     = 3404;
+constexpr int IDC_BTN_SET_PAUSE     = 3405;
+constexpr int IDC_BTN_CLR_PAUSE     = 3406;
+
+struct KeyCaptureState {
+    bool running{true};
+    std::wstring capturedKey;
+};
+
+static LRESULT CALLBACK KeyCaptureSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                               UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* state = reinterpret_cast<KeyCaptureState*>(dwRefData);
+    if (state) {
+        if (uMsg == WM_CLOSE) {
+            state->capturedKey.clear();
+            state->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+        if (uMsg == WM_COMMAND && LOWORD(wParam) == IDCANCEL) {
+            state->capturedKey.clear();
+            state->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, KeyCaptureSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+std::wstring show_key_capture_dialog(HWND parentHwnd) {
+    KeyCaptureState state;
+
+    HWND hKeyDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"Capture Shortcut",
+                                  WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, 380, 160,
+                                  parentHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hKeyDlg) return L"";
+
+    SetWindowSubclass(hKeyDlg, KeyCaptureSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
+
+    HFONT hFont = CreateFontW(16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH, L"Segoe UI");
+
+    HWND hPrompt = CreateWindowExW(0, L"STATIC", L"Press the desired key combination...\n(e.g., Ctrl + Shift + R or F9)",
+                                  WS_CHILD | WS_VISIBLE | SS_CENTER,
+                                  20, 20, 320, 45, hKeyDlg, nullptr, nullptr, nullptr);
+    SendMessageW(hPrompt, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+    HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      140, 75, 80, 30, hKeyDlg, (HMENU)IDCANCEL, nullptr, nullptr);
+    SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
+    AccessibilityManager::instance().set_accessible_name(hBtnCancel, L"Cancel");
+
+    HWND hPrevFocus = GetFocus();
+    EnableWindow(parentHwnd, FALSE);
+    SetFocus(hKeyDlg);
+    AccessibilityManager::instance().speak(L"Press your desired shortcut keys now", hKeyDlg);
+
+    MSG msg{};
+    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+            int vk = static_cast<int>(msg.wParam);
+            if (vk != VK_CONTROL && vk != VK_SHIFT && vk != VK_MENU && vk != VK_LWIN && vk != VK_RWIN) {
+                std::vector<std::wstring> parts;
+                if (GetKeyState(VK_CONTROL) & 0x8000) parts.push_back(L"ctrl");
+                if (GetKeyState(VK_MENU) & 0x8000) parts.push_back(L"alt");
+                if (GetKeyState(VK_SHIFT) & 0x8000) parts.push_back(L"shift");
+
+                std::wstring keyStr;
+                if (vk >= VK_F1 && vk <= VK_F24) {
+                    keyStr = L"f" + std::to_wstring(vk - VK_F1 + 1);
+                } else if (vk == VK_OEM_PERIOD) keyStr = L".";
+                else if (vk == VK_OEM_2) keyStr = L"/";
+                else if (vk == VK_OEM_COMMA) keyStr = L",";
+                else if (vk == VK_OEM_MINUS) keyStr = L"-";
+                else if (vk == VK_OEM_PLUS) keyStr = L"=";
+                else if (vk == VK_SPACE) keyStr = L"space";
+                else if (vk == VK_RETURN) keyStr = L"enter";
+                else if (vk == VK_UP) keyStr = L"up";
+                else if (vk == VK_DOWN) keyStr = L"down";
+                else if (vk == VK_LEFT) keyStr = L"left";
+                else if (vk == VK_RIGHT) keyStr = L"right";
+                else if (vk >= 'A' && vk <= 'Z') {
+                    keyStr = static_cast<wchar_t>(towlower(static_cast<wchar_t>(vk)));
+                } else if (vk >= '0' && vk <= '9') {
+                    keyStr = static_cast<wchar_t>(vk);
+                }
+
+                if (!keyStr.empty()) {
+                    parts.push_back(keyStr);
+                    std::wstring full;
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        if (i > 0) full += L"+";
+                        full += parts[i];
+                    }
+                    state.capturedKey = full;
+                    state.running = false;
+                    break;
+                }
+            }
+        }
+
+        if (msg.message == WM_CLOSE || (msg.message == WM_COMMAND && LOWORD(msg.wParam) == IDCANCEL)) {
+            state.capturedKey.clear();
+            state.running = false;
+            break;
+        }
+
+        if (!IsDialogMessageW(hKeyDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(parentHwnd, TRUE);
+    if (hPrevFocus && IsWindow(hPrevFocus) && IsWindowVisible(hPrevFocus) && IsWindowEnabled(hPrevFocus)) {
+        SetFocus(hPrevFocus);
+    } else {
+        SetFocus(parentHwnd);
+    }
+    RemoveWindowSubclass(hKeyDlg, KeyCaptureSubclassProc, 1);
+    DestroyWindow(hKeyDlg);
+    DeleteObject(hFont);
+    return state.capturedKey;
+}
+
+static LRESULT CALLBACK VolumeSliderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                                 UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
+    switch (uMsg) {
+    case WM_GETDLGCODE:
+        // Intercept arrows for precise 1-step control while allowing Tab navigation
+        return DLGC_WANTARROWS;
+
+    case WM_KEYDOWN: {
+        int curPos = (int)SendMessageW(hWnd, TBM_GETPOS, 0, 0);
+        int minVal = (int)SendMessageW(hWnd, TBM_GETRANGEMIN, 0, 0);
+        int maxVal = (int)SendMessageW(hWnd, TBM_GETRANGEMAX, 0, 0);
+        int newPos = curPos;
+
+        if (wParam == VK_LEFT || wParam == VK_DOWN) {
+            newPos = std::max(minVal, curPos - 1);
+        } else if (wParam == VK_RIGHT || wParam == VK_UP) {
+            newPos = std::min(maxVal, curPos + 1);
+        } else if (wParam == VK_PRIOR) {
+            newPos = std::min(maxVal, curPos + 10);
+        } else if (wParam == VK_NEXT) {
+            newPos = std::max(minVal, curPos - 10);
+        } else if (wParam == VK_HOME) {
+            newPos = minVal;
+        } else if (wParam == VK_END) {
+            newPos = maxVal;
+        } else {
+            break;
+        }
+
+        if (newPos != curPos) {
+            SendMessageW(GetParent(hWnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBPOSITION, newPos), (LPARAM)hWnd);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        SetCapture(hWnd);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        int mouseX = GET_X_LPARAM(lParam);
+        int channelWidth = rc.right - 20;
+        if (channelWidth > 0) {
+            float ratio = std::clamp(static_cast<float>(mouseX - 10) / static_cast<float>(channelWidth), 0.0f, 1.0f);
+            int minVal = (int)SendMessageW(hWnd, TBM_GETRANGEMIN, 0, 0);
+            int maxVal = (int)SendMessageW(hWnd, TBM_GETRANGEMAX, 0, 0);
+            int curPos = (int)SendMessageW(hWnd, TBM_GETPOS, 0, 0);
+            int newPos = std::clamp(minVal + static_cast<int>(std::round(ratio * (maxVal - minVal))), minVal, maxVal);
+            if (newPos != curPos) {
+                SendMessageW(GetParent(hWnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, newPos), (LPARAM)hWnd);
+            }
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE: {
+        if ((wParam & MK_LBUTTON) && GetCapture() == hWnd) {
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            int mouseX = GET_X_LPARAM(lParam);
+            int channelWidth = rc.right - 20;
+            if (channelWidth > 0) {
+                float ratio = std::clamp(static_cast<float>(mouseX - 10) / static_cast<float>(channelWidth), 0.0f, 1.0f);
+                int minVal = (int)SendMessageW(hWnd, TBM_GETRANGEMIN, 0, 0);
+                int maxVal = (int)SendMessageW(hWnd, TBM_GETRANGEMAX, 0, 0);
+                int curPos = (int)SendMessageW(hWnd, TBM_GETPOS, 0, 0);
+                int newPos = std::clamp(minVal + static_cast<int>(std::round(ratio * (maxVal - minVal))), minVal, maxVal);
+                if (newPos != curPos) {
+                    SendMessageW(GetParent(hWnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, newPos), (LPARAM)hWnd);
+                }
+            }
+            return 0;
+        }
+        break;
+    }
+
+    case WM_LBUTTONUP: {
+        if (GetCapture() == hWnd) {
+            ReleaseCapture();
+            return 0;
+        }
+        break;
+    }
+
+    case WM_MOUSEWHEEL: {
+        short zDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+        int cur = (int)SendMessageW(hWnd, TBM_GETPOS, 0, 0);
+        int minVal = (int)SendMessageW(hWnd, TBM_GETRANGEMIN, 0, 0);
+        int maxVal = (int)SendMessageW(hWnd, TBM_GETRANGEMAX, 0, 0);
+        int step = (zDelta > 0) ? 2 : -2;
+        int newPos = std::clamp(cur + step, minVal, maxVal);
+        if (newPos != cur) {
+            SendMessageW(GetParent(hWnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBPOSITION, newPos), (LPARAM)hWnd);
+        }
+        return 0;
+    }
+
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hWnd, VolumeSliderSubclassProc, uIdSubclass);
+        break;
+    }
+
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+void switch_tab(DialogContext* ctx, int tabIdx) {
+    if (!ctx) return;
+
+    ShowWindow(ctx->hPageGeneral, tabIdx == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageAudio,   tabIdx == 1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageLibrary, tabIdx == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx->hPageHotkeys, tabIdx == 3 ? SW_SHOW : SW_HIDE);
+
+    HWND active = (tabIdx == 0) ? ctx->hPageGeneral :
+                  (tabIdx == 1) ? ctx->hPageAudio :
+                  (tabIdx == 2) ? ctx->hPageLibrary : ctx->hPageHotkeys;
+    SetWindowPos(active, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+
+    InvalidateRect(active, nullptr, TRUE);
+    UpdateWindow(active);
+    InvalidateRect(ctx->hDlg, nullptr, TRUE);
+    UpdateWindow(ctx->hDlg);
+}
+
+LRESULT CALLBACK PageProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_COMMAND:
+        return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
+
+    case WM_HSCROLL:
+        return SendMessageW(GetParent(hWnd), msg, wParam, lParam);
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, RGB(226, 232, 240));
+        SetBkColor(hdc, RGB(15, 23, 42));
+        auto* ctx = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(GetParent(hWnd), GWLP_USERDATA));
+        return (INT_PTR)(ctx && ctx->hPageBrush ? ctx->hPageBrush : GetStockObject(NULL_BRUSH));
+    }
+
+    default:
+        break;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    DialogContext* ctx = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+
+        RECT rcClient;
+        GetClientRect(hWnd, &rcClient);
+
+        HBRUSH hBg = CreateSolidBrush(RGB(11, 18, 30));
+        FillRect(hdc, &rcClient, hBg);
+        DeleteObject(hBg);
+
+        // Top Banner Gradient Card: (18, 18) to (rcClient.right - 18, 88)
+        RECT rcBanner{18, 18, rcClient.right - 18, 88};
+        TRIVERTEX vert[2];
+        vert[0].x = rcBanner.left;
+        vert[0].y = rcBanner.top;
+        vert[0].Red = (COLOR16)(30 << 8);
+        vert[0].Green = (COLOR16)(64 << 8);
+        vert[0].Blue = (COLOR16)(175 << 8);
+        vert[0].Alpha = 0;
+
+        vert[1].x = rcBanner.right;
+        vert[1].y = rcBanner.bottom;
+        vert[1].Red = (COLOR16)(8 << 8);
+        vert[1].Green = (COLOR16)(145 << 8);
+        vert[1].Blue = (COLOR16)(178 << 8);
+        vert[1].Alpha = 0;
+
+        GRADIENT_RECT gRect{0, 1};
+        GradientFill(hdc, vert, 2, &gRect, 1, GRADIENT_FILL_RECT_H);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        HFONT hOldFont = nullptr;
+        if (ctx && ctx->hTitleFont) {
+            hOldFont = (HFONT)SelectObject(hdc, ctx->hTitleFont);
+        }
+        TextOutW(hdc, 35, 28, L"Preferences", 11);
+
+        if (ctx && ctx->hSubFont) {
+            SelectObject(hdc, ctx->hSubFont);
+        }
+        SetTextColor(hdc, RGB(220, 235, 250));
+        TextOutW(hdc, 35, 56, L"Configure your recording experience.", 36);
+
+        if (hOldFont) {
+            SelectObject(hdc, hOldFont);
+        }
+
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_NOTIFY: {
+        auto* nmhdr = reinterpret_cast<NMHDR*>(lParam);
+        if (nmhdr && nmhdr->idFrom == IDC_TAB_MAIN && nmhdr->code == TCN_SELCHANGE) {
+            if (ctx && ctx->hTab) {
+                int curTab = TabCtrl_GetCurSel(ctx->hTab);
+                switch_tab(ctx, curTab);
+            }
+            return 0;
+        }
+        break;
+    }
+
+    case WM_HSCROLL: {
+        if (AccessibilityManager::instance().is_programmatic_slider_update()) {
+            return 0;
+        }
+        HWND hScroll = (HWND)lParam;
+        WORD sbCode = LOWORD(wParam);
+        auto read_slider_pos = [&](HWND hSlider, int minV, int maxV) -> int {
+            int p = (sbCode == TB_THUMBPOSITION || sbCode == TB_THUMBTRACK)
+                ? static_cast<int>(static_cast<short>(HIWORD(wParam)))
+                : static_cast<int>(SendMessageW(hSlider, TBM_GETPOS, 0, 0));
+            return std::clamp(p, minV, maxV);
+        };
+        if (ctx && hScroll == ctx->hSliderMicVol) {
+            int pos = read_slider_pos(ctx->hSliderMicVol, 0, 200);
+            std::wstring valStr = format_volume_label(pos);
+            SetWindowTextW(ctx->hLblMicVolVal, valStr.c_str());
+            std::wstring accVal = format_acc_percent_value(pos);
+            std::wstring speech = (pos > 100)
+                ? (L"Mic volume " + std::to_wstring(pos) + L" percent boost")
+                : (L"Mic volume " + std::to_wstring(pos) + L" percent");
+            AccessibilityManager::instance().announce_slider_value(
+                ctx->hSliderMicVol, ctx->hLblMicVolVal, accVal, speech, ctx->hDlg);
+            SendMessageW(ctx->hSliderMicVol, TBM_SETPOS, TRUE, pos);
+        } else if (ctx && hScroll == ctx->hSliderSysVol) {
+            int pos = read_slider_pos(ctx->hSliderSysVol, 0, 200);
+            std::wstring valStr = format_volume_label(pos);
+            SetWindowTextW(ctx->hLblSysVolVal, valStr.c_str());
+            std::wstring accVal = format_acc_percent_value(pos);
+            std::wstring speech = (pos > 100)
+                ? (L"System volume " + std::to_wstring(pos) + L" percent boost")
+                : (L"System volume " + std::to_wstring(pos) + L" percent");
+            AccessibilityManager::instance().announce_slider_value(
+                ctx->hSliderSysVol, ctx->hLblSysVolVal, accVal, speech, ctx->hDlg);
+            SendMessageW(ctx->hSliderSysVol, TBM_SETPOS, TRUE, pos);
+        } else if (ctx && hScroll == ctx->hSliderDenoise) {
+            int pos = read_slider_pos(ctx->hSliderDenoise, 0, 100);
+            std::wstring txt = std::to_wstring(pos) + L"%";
+            SetWindowTextW(ctx->hLblDenoiseVal, txt.c_str());
+            std::wstring accVal = format_acc_percent_value(pos);
+            AccessibilityManager::instance().announce_slider_value(
+                ctx->hSliderDenoise, ctx->hLblDenoiseVal, accVal,
+                L"Denoise strength " + std::to_wstring(pos) + L" percent", ctx->hDlg);
+            SendMessageW(ctx->hSliderDenoise, TBM_SETPOS, TRUE, pos);
+        }
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (!ctx) break;
+
+        if (id == IDC_BTN_CANCEL) {
+            ctx->running = false;
+            return 0;
+        }
+
+        if (id == IDC_CHK_DENOISE) {
+            BOOL checked = (SendMessageW(ctx->hChkDenoise, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            EnableWindow(ctx->hSliderDenoise, checked);
+            return 0;
+        }
+
+        if (id == IDC_BTN_SET_REC) {
+            std::wstring captured = show_key_capture_dialog(hWnd);
+            if (!captured.empty()) {
+                ctx->tempRecKey = captured;
+                SetWindowTextW(ctx->hEditHkRec, captured.c_str());
+                NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hEditHkRec, OBJID_CLIENT, CHILDID_SELF);
+            }
+            return 0;
+        }
+
+        if (id == IDC_BTN_CLR_REC) {
+            ctx->tempRecKey = L"None";
+            SetWindowTextW(ctx->hEditHkRec, L"None");
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hEditHkRec, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_BTN_SET_PAUSE) {
+            std::wstring captured = show_key_capture_dialog(hWnd);
+            if (!captured.empty()) {
+                ctx->tempPauseKey = captured;
+                SetWindowTextW(ctx->hEditHkPause, captured.c_str());
+                NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hEditHkPause, OBJID_CLIENT, CHILDID_SELF);
+            }
+            return 0;
+        }
+
+        if (id == IDC_BTN_CLR_PAUSE) {
+            ctx->tempPauseKey = L"None";
+            SetWindowTextW(ctx->hEditHkPause, L"None");
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hEditHkPause, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_EDIT_COUNT && HIWORD(wParam) == EN_CHANGE && ctx->hSpinCount) {
+            wchar_t buf[32]{};
+            GetWindowTextW(ctx->hEditCount, buf, 32);
+            int val = std::clamp(_wtoi(buf), 0, 10);
+            std::wstring accVal = format_acc_seconds_value(val);
+            AccessibilityManager::instance().set_accessible_value(ctx->hSpinCount, accVal);
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hSpinCount, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_EDIT_BOOST && HIWORD(wParam) == EN_CHANGE && ctx->hSpinBoost) {
+            wchar_t buf[32]{};
+            GetWindowTextW(ctx->hEditBoost, buf, 32);
+            int val = std::clamp(_wtoi(buf), 0, 30);
+            std::wstring accVal = format_acc_db_value(val);
+            AccessibilityManager::instance().set_accessible_value(ctx->hSpinBoost, accVal);
+            AccessibilityManager::instance().set_accessible_value(ctx->hEditBoost, accVal);
+            HWND hNotify = (GetFocus() == ctx->hEditBoost) ? ctx->hEditBoost : ctx->hSpinBoost;
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hNotify, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_COMBO_RATE && HIWORD(wParam) == CBN_SELCHANGE) {
+            wchar_t rateBuf[32]{};
+            GetWindowTextW(ctx->hComboRate, rateBuf, 32);
+            AccessibilityManager::instance().set_accessible_value(
+                ctx->hComboRate, format_acc_speed_value(rateBuf));
+            NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, ctx->hComboRate, OBJID_CLIENT, CHILDID_SELF);
+            return 0;
+        }
+
+        if (id == IDC_COMBO_FMT && HIWORD(wParam) == CBN_SELCHANGE) {
+            wchar_t fmtBuf[64];
+            GetWindowTextW(ctx->hComboFmt, fmtBuf, 64);
+            bool isMp3 = (wcscmp(fmtBuf, L"MP3") == 0 || wcscmp(fmtBuf, L"AAC") == 0);
+            ShowWindow(ctx->hLblBit, isMp3 ? SW_SHOW : SW_HIDE);
+            ShowWindow(ctx->hComboBit, isMp3 ? SW_SHOW : SW_HIDE);
+            return 0;
+        }
+
+        if (id == IDC_BTN_BROWSE) {
+            BROWSEINFOW bi{};
+            bi.hwndOwner = hWnd;
+            bi.lpszTitle = L"Select Save Folder";
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+            if (pidl) {
+                wchar_t selPath[MAX_PATH];
+                if (SHGetPathFromIDListW(pidl, selPath)) {
+                    SetWindowTextW(ctx->hEditPath, selPath);
+                }
+                CoTaskMemFree(pidl);
+            }
+            return 0;
+        }
+
+        if (id == IDC_BTN_SAVE) {
+            if (ctx->tempRecKey == ctx->tempPauseKey && !ctx->tempRecKey.empty() && ctx->tempRecKey != L"None") {
+                MessageBoxW(hWnd, L"Hotkeys cannot be the same!", L"Conflict", MB_ICONWARNING | MB_OK);
+                return 0;
+            }
+
+            wchar_t buf[MAX_PATH];
+            GetWindowTextW(ctx->hEditPath, buf, MAX_PATH);
+            ctx->settings->savePath = buf;
+
+            GetWindowTextW(ctx->hEditCount, buf, MAX_PATH);
+            ctx->settings->countdownSeconds = std::clamp(_wtoi(buf), 0, 10);
+
+            GetWindowTextW(ctx->hEditPattern, buf, MAX_PATH);
+            ctx->settings->filenamePattern = buf;
+
+            ctx->settings->autoOpenLibrary = (SendMessageW(ctx->hChkAutoLib, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->revealInFolderAfterSave = (SendMessageW(ctx->hChkReveal, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->promptOpenLibrary = (SendMessageW(ctx->hChkPromptLib, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->playBeeps = (SendMessageW(ctx->hChkBeeps, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->announceLevelContinuously = (SendMessageW(ctx->hChkAnnounceLevel, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+            GetWindowTextW(ctx->hComboFmt, buf, MAX_PATH);
+            ctx->settings->format = buf;
+
+            GetWindowTextW(ctx->hComboBit, buf, MAX_PATH);
+            ctx->settings->bitrate = buf;
+
+            GetWindowTextW(ctx->hComboSr, buf, MAX_PATH);
+            int parsedSr = _wtoi(buf);
+            if (parsedSr >= 16000 && parsedSr <= 48000) {
+                ctx->settings->sampleRate = static_cast<uint32_t>(parsedSr);
+            } else {
+                ctx->settings->sampleRate = 48000;
+            }
+
+            ctx->settings->separateTracks = (SendMessageW(ctx->hChkSep, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->micVolume = std::clamp((int)SendMessageW(ctx->hSliderMicVol, TBM_GETPOS, 0, 0), 0, 200);
+            ctx->settings->systemVolume = std::clamp((int)SendMessageW(ctx->hSliderSysVol, TBM_GETPOS, 0, 0), 0, 200);
+            ctx->settings->enableDenoise = (SendMessageW(ctx->hChkDenoise, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->denoiseStrength = (int)SendMessageW(ctx->hSliderDenoise, TBM_GETPOS, 0, 0);
+
+            GetWindowTextW(ctx->hEditBoost, buf, MAX_PATH);
+            ctx->settings->micBoostDb = std::clamp(_wtoi(buf), 0, 30);
+            ctx->settings->skipSilence = (SendMessageW(ctx->hChkSilence, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->settings->normalizeAudio = (SendMessageW(ctx->hChkNormalize, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+            GetWindowTextW(ctx->hComboRate, buf, MAX_PATH);
+            ctx->settings->libraryPlaybackRate = buf;
+            ctx->settings->confirmDelete = (SendMessageW(ctx->hChkConfirmDel, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+            ctx->settings->hotkeyRec = ctx->tempRecKey;
+            ctx->settings->hotkeyPause = ctx->tempPauseKey;
+
+            ctx->settings->save();
+            ctx->saved = true;
+            ctx->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, RGB(226, 232, 240));
+        SetBkColor(hdc, RGB(11, 18, 30));
+        return (INT_PTR)(ctx && ctx->hDlgBrush ? ctx->hDlgBrush : GetStockObject(NULL_BRUSH));
+    }
+
+    case WM_CLOSE:
+        if (ctx) ctx->running = false;
+        PostMessageW(hWnd, WM_NULL, 0, 0);
+        return 0;
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings) {
+    DialogContext ctx;
+    ctx.settings = &settings;
+    ctx.tempRecKey = settings.hotkeyRec;
+    ctx.tempPauseKey = settings.hotkeyPause;
+    ctx.hPageBrush = CreateSolidBrush(RGB(15, 23, 42));
+    ctx.hDlgBrush = CreateSolidBrush(RGB(11, 18, 30));
+
+    static bool s_classesRegistered = false;
+    if (!s_classesRegistered) {
+        WNDCLASSEXW pcx{};
+        pcx.cbSize = sizeof(WNDCLASSEXW);
+        pcx.lpfnWndProc = PageProc;
+        pcx.hInstance = GetModuleHandleW(nullptr);
+        pcx.hbrBackground = CreateSolidBrush(RGB(15, 23, 42));
+        pcx.lpszClassName = kSettingsPageClassName;
+        RegisterClassExW(&pcx);
+
+        WNDCLASSEXW dcx{};
+        dcx.cbSize = sizeof(WNDCLASSEXW);
+        dcx.lpfnWndProc = SettingsWndProc;
+        dcx.hInstance = GetModuleHandleW(nullptr);
+        dcx.hbrBackground = CreateSolidBrush(RGB(11, 18, 30));
+        dcx.lpszClassName = kSettingsDlgClassName;
+        RegisterClassExW(&dcx);
+
+        s_classesRegistered = true;
+    }
+
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSettingsDlgClassName, L"Settings",
+                               WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
+                               CW_USEDEFAULT, CW_USEDEFAULT, 720, 600,
+                               parentHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hDlg) return false;
+
+    ctx.hDlg = hDlg;
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&ctx));
+
+    ctx.hTitleFont = CreateFontW(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH, L"Segoe UI");
+    ctx.hSubFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH, L"Segoe UI");
+
+    HFONT hFont = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH, L"Segoe UI");
+
+    // Tab Control - Placed at (18, 100, 670, 420)
+    ctx.hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+                               18, 100, 670, 420, hDlg, (HMENU)IDC_TAB_MAIN, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(ctx.hTab, WM_SETFONT, (WPARAM)hFont, TRUE);
+    AccessibilityManager::instance().set_accessible_name(ctx.hTab, L"Settings categories");
+
+    TCITEMW tie{};
+    tie.mask = TCIF_TEXT;
+    tie.pszText = (LPWSTR)L"General";
+    TabCtrl_InsertItem(ctx.hTab, 0, &tie);
+    tie.pszText = (LPWSTR)L"Audio";
+    TabCtrl_InsertItem(ctx.hTab, 1, &tie);
+    tie.pszText = (LPWSTR)L"Library";
+    TabCtrl_InsertItem(ctx.hTab, 2, &tie);
+    tie.pszText = (LPWSTR)L"Shortcuts";
+    TabCtrl_InsertItem(ctx.hTab, 3, &tie);
+
+    RECT pageRect{24, 130, 682, 515};
+    int pW = pageRect.right - pageRect.left;
+    int pH = pageRect.bottom - pageRect.top;
+
+    // -------------------------------------------------------------
+    // Page 1: General
+    // -------------------------------------------------------------
+    ctx.hPageGeneral = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
+                                       WS_CHILD | WS_VISIBLE,
+                                       pageRect.left, pageRect.top, pW, pH,
+                                       hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    // Group 1: Storage and Naming
+    HWND hGrpStore = CreateWindowExW(0, L"BUTTON", L"Storage and Naming",
+                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                     8, 2, 642, 140, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"Save &folder:", WS_CHILD | WS_VISIBLE,
+                    20, 24, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+    std::wstring displaySavePath = settings.savePath.empty() ? AppSettings::get_default_save_path() : settings.savePath;
+    ctx.hEditPath = CreateWindowExW(0, L"EDIT", displaySavePath.c_str(),
+                                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
+                                    135, 22, 410, 26, ctx.hPageGeneral, (HMENU)IDC_EDIT_PATH, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditPath, L"Save folder");
+    HWND hBtnBrowse = CreateWindowExW(0, L"BUTTON", L"&Browse",
+                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      555, 22, 85, 26, ctx.hPageGeneral, (HMENU)IDC_BTN_BROWSE, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnBrowse, L"Browse for save folder");
+
+    CreateWindowExW(0, L"STATIC", L"Count&down (sec):", WS_CHILD | WS_VISIBLE,
+                    20, 58, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+    ctx.hEditCount = CreateWindowExW(0, L"EDIT", std::to_wstring(settings.countdownSeconds).c_str(),
+                                     WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER,
+                                     135, 56, 75, 24, ctx.hPageGeneral, (HMENU)IDC_EDIT_COUNT, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditCount, L"Countdown seconds");
+    ctx.hSpinCount = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                      WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                      0, 0, 0, 0, ctx.hPageGeneral, (HMENU)IDC_SPIN_COUNT, nullptr, nullptr);
+    SendMessageW(ctx.hSpinCount, UDM_SETBUDDY, (WPARAM)ctx.hEditCount, 0);
+    SendMessageW(ctx.hSpinCount, UDM_SETRANGE32, 0, 10);
+    AccessibilityManager::instance().set_accessible_name(ctx.hSpinCount, L"Countdown");
+    AccessibilityManager::instance().set_accessible_role(ctx.hSpinCount, ROLE_SYSTEM_SPINBUTTON);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSpinCount, format_acc_seconds_value(settings.countdownSeconds));
+
+    CreateWindowExW(0, L"STATIC", L"Filename &pattern:", WS_CHILD | WS_VISIBLE,
+                    20, 88, 110, 20, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+    ctx.hEditPattern = CreateWindowExW(0, L"EDIT", settings.filenamePattern.c_str(),
+                                       WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       135, 86, 505, 26, ctx.hPageGeneral, (HMENU)IDC_EDIT_PATTERN, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditPattern, L"Filename pattern");
+    HWND hHintTokens = CreateWindowExW(0, L"STATIC", L"Available tokens: {title}, {date}, {time}, {type}",
+                                       WS_CHILD | WS_VISIBLE,
+                                       135, 116, 505, 18, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+
+    // Group 2: After Save
+    HWND hGrpAfter = CreateWindowExW(0, L"BUTTON", L"After Save",
+                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                     8, 142, 642, 138, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+
+    ctx.hChkAutoLib = CreateWindowExW(0, L"BUTTON", L"&Open the library automatically after a successful save",
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                      20, 162, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_AUTO_LIB, nullptr, nullptr);
+    SendMessageW(ctx.hChkAutoLib, BM_SETCHECK, settings.autoOpenLibrary ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkAutoLib, L"Open the library automatically after a successful save");
+
+    ctx.hChkReveal = CreateWindowExW(0, L"BUTTON", L"&Reveal the new file in Explorer after saving",
+                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                     20, 188, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_REVEAL, nullptr, nullptr);
+    SendMessageW(ctx.hChkReveal, BM_SETCHECK, settings.revealInFolderAfterSave ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkReveal, L"Reveal the new file in Explorer after saving");
+
+    ctx.hChkPromptLib = CreateWindowExW(0, L"BUTTON", L"Pro&mpt to open library if neither of the above are checked",
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                        20, 214, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_PROMPT_LIB, nullptr, nullptr);
+    SendMessageW(ctx.hChkPromptLib, BM_SETCHECK, settings.promptOpenLibrary ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkPromptLib, L"Prompt to open library if neither of the above are checked");
+
+    HWND hHintAfter = CreateWindowExW(0, L"STATIC", L"If both are enabled, the library opens first and Explorer reveal stays optional for manual use.",
+                                      WS_CHILD | WS_VISIBLE,
+                                      20, 240, 615, 34, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+
+    // Group 3: Alerts
+    HWND hGrpAlerts = CreateWindowExW(0, L"BUTTON", L"Alerts",
+                                      WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                      8, 286, 642, 86, ctx.hPageGeneral, nullptr, nullptr, nullptr);
+
+    ctx.hChkBeeps = CreateWindowExW(0, L"BUTTON", L"Play feedbac&k beeps for start, stop, pause, and resume",
+                                    WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                    20, 308, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_BEEPS, nullptr, nullptr);
+    SendMessageW(ctx.hChkBeeps, BM_SETCHECK, settings.playBeeps ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkBeeps, L"Play feedback beeps for start, stop, pause, and resume");
+
+    ctx.hChkAnnounceLevel = CreateWindowExW(0, L"BUTTON", L"&Announce level continuously while recording",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                            20, 336, 615, 22, ctx.hPageGeneral, (HMENU)IDC_CHK_ANNOUNCE_LEVEL, nullptr, nullptr);
+    SendMessageW(ctx.hChkAnnounceLevel, BM_SETCHECK, settings.announceLevelContinuously ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkAnnounceLevel, L"Announce level continuously while recording");
+
+    // -------------------------------------------------------------
+    // Page 2: Audio (Output Format, Sample Rate, Audio Levels, Voice Processing)
+    // -------------------------------------------------------------
+    ctx.hPageAudio = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
+                                     WS_CHILD,
+                                     pageRect.left, pageRect.top, pW, pH,
+                                     hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    // Group 1: Output Format & Sample Rate
+    HWND hGrpOut = CreateWindowExW(0, L"BUTTON", L"Output Format & Sample Rate",
+                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                   8, 2, 642, 95, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"&Format:", WS_CHILD | WS_VISIBLE,
+                    20, 22, 55, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hComboFmt = CreateWindowExW(0, L"COMBOBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                    75, 20, 100, 120, ctx.hPageAudio, (HMENU)IDC_COMBO_FMT, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hComboFmt, L"Output format");
+    SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"MP3");
+    SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"WAV");
+    SendMessageW(ctx.hComboFmt, CB_ADDSTRING, 0, (LPARAM)L"AAC");
+    SendMessageW(ctx.hComboFmt, CB_SELECTSTRING, -1, (LPARAM)settings.format.c_str());
+
+    CreateWindowExW(0, L"STATIC", L"Sample &rate:", WS_CHILD | WS_VISIBLE,
+                    185, 22, 80, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hComboSr = CreateWindowExW(0, L"COMBOBOX", L"",
+                                   WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                   270, 20, 120, 150, ctx.hPageAudio, (HMENU)IDC_COMBO_SR, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hComboSr, L"Sample rate");
+    SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"16000 Hz");
+    SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"22050 Hz");
+    SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"32000 Hz");
+    SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"44100 Hz");
+    SendMessageW(ctx.hComboSr, CB_ADDSTRING, 0, (LPARAM)L"48000 Hz");
+
+    std::wstring srStr = std::to_wstring(settings.sampleRate) + L" Hz";
+    if (SendMessageW(ctx.hComboSr, CB_SELECTSTRING, -1, (LPARAM)srStr.c_str()) == CB_ERR) {
+        SendMessageW(ctx.hComboSr, CB_SETCURSEL, 4, 0); // Default 48000
+    }
+
+    ctx.hLblBit = CreateWindowExW(0, L"STATIC", L"&Bitrate:", WS_CHILD | WS_VISIBLE,
+                                  400, 22, 50, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hComboBit = CreateWindowExW(0, L"COMBOBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                    455, 20, 120, 120, ctx.hPageAudio, (HMENU)IDC_COMBO_BIT, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hComboBit, L"Bitrate");
+    SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"128k");
+    SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"192k");
+    SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"256k");
+    SendMessageW(ctx.hComboBit, CB_ADDSTRING, 0, (LPARAM)L"320k");
+    SendMessageW(ctx.hComboBit, CB_SELECTSTRING, -1, (LPARAM)(settings.bitrate.empty() ? L"192k" : settings.bitrate.c_str()));
+
+    ctx.hChkSep = CreateWindowExW(0, L"BUTTON", L"Also save separate mic and system &tracks when both are recorded",
+                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                  20, 56, 615, 24, ctx.hPageAudio, (HMENU)IDC_CHK_SEP, nullptr, nullptr);
+    SendMessageW(ctx.hChkSep, BM_SETCHECK, settings.separateTracks ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkSep, L"Also save separate mic and system tracks when both are recorded");
+
+    // Group 2: Audio Volume Levels & Boost
+    HWND hGrpVol = CreateWindowExW(0, L"BUTTON", L"Audio Volume Levels & Boost (0 - 200%)",
+                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                   8, 102, 642, 92, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"&Mic Volume:", WS_CHILD | WS_VISIBLE,
+                    20, 124, 85, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hSliderMicVol = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
+                                        110, 123, 395, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_MIC_VOL, nullptr, nullptr);
+    SendMessageW(ctx.hSliderMicVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
+    SendMessageW(ctx.hSliderMicVol, TBM_SETTICFREQ, 10, 0);
+    SendMessageW(ctx.hSliderMicVol, TBM_SETLINESIZE, 0, 1);
+    SendMessageW(ctx.hSliderMicVol, TBM_SETPAGESIZE, 0, 10);
+    SendMessageW(ctx.hSliderMicVol, TBM_SETPOS, TRUE, settings.micVolume);
+    SetWindowSubclass(ctx.hSliderMicVol, VolumeSliderSubclassProc, 201, 0);
+
+    ctx.hLblMicVolVal = CreateWindowExW(0, L"STATIC", format_volume_label(settings.micVolume).c_str(),
+                                        WS_CHILD | WS_VISIBLE,
+                                        515, 124, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"S&ystem Volume:", WS_CHILD | WS_VISIBLE,
+                    20, 158, 85, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hSliderSysVol = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ,
+                                        110, 157, 395, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_SYS_VOL, nullptr, nullptr);
+    SendMessageW(ctx.hSliderSysVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
+    SendMessageW(ctx.hSliderSysVol, TBM_SETTICFREQ, 10, 0);
+    SendMessageW(ctx.hSliderSysVol, TBM_SETLINESIZE, 0, 1);
+    SendMessageW(ctx.hSliderSysVol, TBM_SETPAGESIZE, 0, 10);
+    SendMessageW(ctx.hSliderSysVol, TBM_SETPOS, TRUE, settings.systemVolume);
+    SetWindowSubclass(ctx.hSliderSysVol, VolumeSliderSubclassProc, 202, 0);
+
+    ctx.hLblSysVolVal = CreateWindowExW(0, L"STATIC", format_volume_label(settings.systemVolume).c_str(),
+                                        WS_CHILD | WS_VISIBLE,
+                                        515, 158, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    // Group 3: Voice Processing & RNNoise
+    HWND hGrpVoice = CreateWindowExW(0, L"BUTTON", L"Voice Processing & Options",
+                                     WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                     8, 200, 642, 205, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    ctx.hChkDenoise = CreateWindowExW(0, L"BUTTON", L"&Enable win-rnnoise neural voice cleanup on the microphone track",
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                      20, 222, 615, 22, ctx.hPageAudio, (HMENU)IDC_CHK_DENOISE, nullptr, nullptr);
+    SendMessageW(ctx.hChkDenoise, BM_SETCHECK, settings.enableDenoise ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkDenoise, L"Enable win-rnnoise neural voice cleanup on the microphone track");
+
+    CreateWindowExW(0, L"STATIC", L"&Denoise:", WS_CHILD | WS_VISIBLE,
+                    20, 248, 65, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hSliderDenoise = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                         90, 247, 415, 24, ctx.hPageAudio, (HMENU)IDC_SLIDER_DENOISE, nullptr, nullptr);
+    SendMessageW(ctx.hSliderDenoise, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(ctx.hSliderDenoise, TBM_SETLINESIZE, 0, 1);
+    SendMessageW(ctx.hSliderDenoise, TBM_SETPAGESIZE, 0, 10);
+    SendMessageW(ctx.hSliderDenoise, TBM_SETPOS, TRUE, settings.denoiseStrength);
+    SetWindowSubclass(ctx.hSliderDenoise, VolumeSliderSubclassProc, 203, 0);
+    EnableWindow(ctx.hSliderDenoise, settings.enableDenoise ? TRUE : FALSE);
+
+    ctx.hLblDenoiseVal = CreateWindowExW(0, L"STATIC", (std::to_wstring(settings.denoiseStrength) + L"%").c_str(),
+                                         WS_CHILD | WS_VISIBLE,
+                                         515, 248, 120, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"Mic &gain boost (dB):", WS_CHILD | WS_VISIBLE,
+                    20, 308, 130, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+    ctx.hEditBoost = CreateWindowExW(0, L"EDIT", std::to_wstring(settings.micBoostDb).c_str(),
+                                     WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER,
+                                     155, 306, 55, 24, ctx.hPageAudio, (HMENU)IDC_EDIT_BOOST, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditBoost, L"Mic gain boost");
+    AccessibilityManager::instance().set_accessible_value(ctx.hEditBoost, format_acc_db_value(settings.micBoostDb));
+    ctx.hSpinBoost = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                      WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                                      0, 0, 0, 0, ctx.hPageAudio, (HMENU)IDC_SPIN_BOOST, nullptr, nullptr);
+    SendMessageW(ctx.hSpinBoost, UDM_SETBUDDY, (WPARAM)ctx.hEditBoost, 0);
+    SendMessageW(ctx.hSpinBoost, UDM_SETRANGE32, 0, 30);
+    AccessibilityManager::instance().set_accessible_name(ctx.hSpinBoost, L"Mic gain boost");
+    AccessibilityManager::instance().set_accessible_role(ctx.hSpinBoost, ROLE_SYSTEM_SPINBUTTON);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSpinBoost, format_acc_db_value(settings.micBoostDb));
+
+    HWND hHintLevels = CreateWindowExW(0, L"STATIC", L"100% is normal volume. 101% - 200% provides extra gain boost.",
+                                       WS_CHILD | WS_VISIBLE,
+                                       225, 308, 410, 20, ctx.hPageAudio, nullptr, nullptr, nullptr);
+
+    ctx.hChkSilence = CreateWindowExW(0, L"BUTTON", L"Sk&ip silent segments during post-processing",
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                      20, 340, 310, 22, ctx.hPageAudio, (HMENU)IDC_CHK_SILENCE, nullptr, nullptr);
+    SendMessageW(ctx.hChkSilence, BM_SETCHECK, settings.skipSilence ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkSilence, L"Skip silent segments during post-processing");
+
+    ctx.hChkNormalize = CreateWindowExW(0, L"BUTTON", L"&Normalize audio peak level (-1 dBFS)",
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                        340, 340, 295, 22, ctx.hPageAudio, (HMENU)IDC_CHK_NORMALIZE, nullptr, nullptr);
+    SendMessageW(ctx.hChkNormalize, BM_SETCHECK, settings.normalizeAudio ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkNormalize, L"Normalize audio peak level (-1 dBFS)");
+
+    AccessibilityManager::instance().set_accessible_name(ctx.hSliderMicVol, L"Mic volume");
+    AccessibilityManager::instance().set_accessible_role(ctx.hSliderMicVol, ROLE_SYSTEM_SLIDER);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSliderMicVol, format_acc_percent_value(settings.micVolume));
+    AccessibilityManager::instance().set_accessible_name(ctx.hSliderSysVol, L"System volume");
+    AccessibilityManager::instance().set_accessible_role(ctx.hSliderSysVol, ROLE_SYSTEM_SLIDER);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSliderSysVol, format_acc_percent_value(settings.systemVolume));
+    AccessibilityManager::instance().set_accessible_name(ctx.hSliderDenoise, L"Denoise strength");
+    AccessibilityManager::instance().set_accessible_role(ctx.hSliderDenoise, ROLE_SYSTEM_SLIDER);
+    AccessibilityManager::instance().set_accessible_value(ctx.hSliderDenoise, format_acc_percent_value(settings.denoiseStrength));
+
+    // -------------------------------------------------------------
+    // Page 3: Library
+    // -------------------------------------------------------------
+    ctx.hPageLibrary = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
+                                       WS_CHILD,
+                                       pageRect.left, pageRect.top, pW, pH,
+                                       hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    // Group 1: Playback Defaults
+    HWND hGrpPlay = CreateWindowExW(0, L"BUTTON", L"Playback Defaults",
+                                    WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                    8, 2, 642, 110, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"&Default speed:", WS_CHILD | WS_VISIBLE,
+                    20, 28, 110, 20, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+    ctx.hComboRate = CreateWindowExW(0, L"COMBOBOX", L"",
+                                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                     135, 26, 120, 140, ctx.hPageLibrary, (HMENU)IDC_COMBO_RATE, nullptr, nullptr);
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"0.5x");
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"0.75x");
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"1.0x");
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"1.25x");
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"1.5x");
+    SendMessageW(ctx.hComboRate, CB_ADDSTRING, 0, (LPARAM)L"2.0x");
+    std::wstring initRate = settings.libraryPlaybackRate.empty() ? L"1.0x" : settings.libraryPlaybackRate;
+    SendMessageW(ctx.hComboRate, CB_SELECTSTRING, -1, (LPARAM)initRate.c_str());
+    AccessibilityManager::instance().set_accessible_name(ctx.hComboRate, L"Playback speed");
+    AccessibilityManager::instance().set_accessible_value(ctx.hComboRate, format_acc_speed_value(initRate));
+
+    ctx.hChkConfirmDel = CreateWindowExW(0, L"BUTTON", L"Con&firm before permanently deleting recordings",
+                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                         20, 68, 615, 24, ctx.hPageLibrary, (HMENU)IDC_CHK_CONFIRM_DEL, nullptr, nullptr);
+    SendMessageW(ctx.hChkConfirmDel, BM_SETCHECK, settings.confirmDelete ? BST_CHECKED : BST_UNCHECKED, 0);
+    AccessibilityManager::instance().set_accessible_name(ctx.hChkConfirmDel, L"Confirm before permanently deleting recordings");
+
+    // Group 2: Keyboard Flow
+    HWND hGrpKeyFlow = CreateWindowExW(0, L"BUTTON", L"Keyboard Flow",
+                                       WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                       8, 120, 642, 100, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+    HWND hHintKeyFlow = CreateWindowExW(0, L"STATIC",
+                                        L"Key bindings in Library:\n"
+                                        L"- Enter / Space: Play or Pause selected recording\n"
+                                        L"- Escape: Close library panel and return to Main Window\n"
+                                        L"- Delete: Remove selected recording\n"
+                                        L"- Ctrl + C: Copy file path to clipboard",
+                                        WS_CHILD | WS_VISIBLE,
+                                        20, 142, 615, 70, ctx.hPageLibrary, nullptr, nullptr, nullptr);
+
+    // -------------------------------------------------------------
+    // Page 4: Shortcuts
+    // -------------------------------------------------------------
+    ctx.hPageHotkeys = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsPageClassName, L"",
+                                       WS_CHILD,
+                                       pageRect.left, pageRect.top, pW, pH,
+                                       hDlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    HWND hGrpHk = CreateWindowExW(0, L"BUTTON", L"Global Hotkeys",
+                                  WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                  8, 2, 642, 160, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(0, L"STATIC", L"St&art / Stop:", WS_CHILD | WS_VISIBLE,
+                    20, 36, 120, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+    ctx.hEditHkRec = CreateWindowExW(0, L"EDIT", ctx.tempRecKey.c_str(),
+                                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | WS_TABSTOP,
+                                     145, 34, 360, 28, ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_REC, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditHkRec, L"Start or Stop global hotkey");
+    HWND hBtnSetRec = CreateWindowExW(0, L"BUTTON", L"S&et",
+                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      515, 34, 60, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_REC, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnSetRec, L"Set Start or Stop hotkey");
+    HWND hBtnClrRec = CreateWindowExW(0, L"BUTTON", L"&X",
+                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      585, 34, 45, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_REC, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnClrRec, L"Clear Start or Stop hotkey");
+
+    CreateWindowExW(0, L"STATIC", L"&Pause / Resume:", WS_CHILD | WS_VISIBLE,
+                    20, 80, 120, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+    ctx.hEditHkPause = CreateWindowExW(0, L"EDIT", ctx.tempPauseKey.c_str(),
+                                       WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | WS_TABSTOP,
+                                       145, 78, 360, 28, ctx.hPageHotkeys, (HMENU)IDC_EDIT_HK_PAUSE, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(ctx.hEditHkPause, L"Pause or Resume global hotkey");
+    HWND hBtnSetPause = CreateWindowExW(0, L"BUTTON", L"Se&t",
+                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                        515, 78, 60, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_SET_PAUSE, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnSetPause, L"Set Pause or Resume hotkey");
+    HWND hBtnClrPause = CreateWindowExW(0, L"BUTTON", L"Clear (&Z)",
+                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                        585, 78, 55, 28, ctx.hPageHotkeys, (HMENU)IDC_BTN_CLR_PAUSE, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnClrPause, L"Clear Pause or Resume hotkey");
+
+    HWND hHintHk = CreateWindowExW(0, L"STATIC", L"Keep shortcuts distinct to avoid accidental actions.",
+                                   WS_CHILD | WS_VISIBLE,
+                                   145, 125, 485, 20, ctx.hPageHotkeys, nullptr, nullptr, nullptr);
+
+    // Save & Cancel Buttons on Main Dialog (Bottom Right)
+    HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"&Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                      470, 526, 95, 32, hDlg, (HMENU)IDC_BTN_CANCEL, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnCancel, L"Cancel");
+    HWND hBtnSave = CreateWindowExW(0, L"BUTTON", L"&Save Settings", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                    575, 526, 115, 32, hDlg, (HMENU)IDC_BTN_SAVE, nullptr, nullptr);
+    AccessibilityManager::instance().set_accessible_name(hBtnSave, L"Save Settings");
+
+    HWND allControls[] = {
+        ctx.hTab,
+        // Page 1
+        hGrpStore, ctx.hEditPath, hBtnBrowse, ctx.hEditCount, ctx.hEditPattern, hHintTokens,
+        hGrpAfter, ctx.hChkAutoLib, ctx.hChkReveal, ctx.hChkPromptLib, hHintAfter,
+        hGrpAlerts, ctx.hChkBeeps, ctx.hChkAnnounceLevel,
+        // Page 2
+        hGrpOut, ctx.hComboFmt, ctx.hComboSr, ctx.hLblBit, ctx.hComboBit, ctx.hChkSep,
+        hGrpVol, ctx.hSliderMicVol, ctx.hLblMicVolVal, ctx.hSliderSysVol, ctx.hLblSysVolVal,
+        hGrpVoice, ctx.hChkDenoise, ctx.hSliderDenoise, ctx.hLblDenoiseVal, ctx.hEditBoost, hHintLevels, ctx.hChkSilence, ctx.hChkNormalize,
+        // Page 3
+        hGrpPlay, ctx.hComboRate, ctx.hChkConfirmDel, hGrpKeyFlow, hHintKeyFlow,
+        // Page 4
+        hGrpHk, ctx.hEditHkRec, hBtnSetRec, hBtnClrRec, ctx.hEditHkPause, hBtnSetPause, hBtnClrPause, hHintHk,
+        // Dialog buttons
+        hBtnCancel, hBtnSave
+    };
+
+    for (HWND c : allControls) {
+        SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
+    }
+
+    bool isMp3 = (settings.format == L"MP3" || settings.format == L"AAC" || settings.format.empty());
+    ShowWindow(ctx.hLblBit, isMp3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(ctx.hComboBit, isMp3 ? SW_SHOW : SW_HIDE);
+
+    auto get_tab_controls = [&](int tabIdx) -> std::vector<HWND> {
+        std::vector<HWND> ctrls;
+        if (tabIdx == 0) {
+            ctrls = { ctx.hEditPath, hBtnBrowse, ctx.hEditCount, ctx.hEditPattern,
+                      ctx.hChkAutoLib, ctx.hChkReveal, ctx.hChkPromptLib, ctx.hChkBeeps, ctx.hChkAnnounceLevel };
+        } else if (tabIdx == 1) {
+            ctrls.push_back(ctx.hComboFmt);
+            ctrls.push_back(ctx.hComboSr);
+            if (IsWindowVisible(ctx.hComboBit)) ctrls.push_back(ctx.hComboBit);
+            ctrls.push_back(ctx.hChkSep);
+            ctrls.push_back(ctx.hSliderMicVol);
+            ctrls.push_back(ctx.hSliderSysVol);
+            ctrls.push_back(ctx.hChkDenoise);
+            if (IsWindowEnabled(ctx.hSliderDenoise)) ctrls.push_back(ctx.hSliderDenoise);
+            ctrls.push_back(ctx.hEditBoost);
+            ctrls.push_back(ctx.hChkSilence);
+            ctrls.push_back(ctx.hChkNormalize);
+        } else if (tabIdx == 2) {
+            ctrls = { ctx.hComboRate, ctx.hChkConfirmDel };
+        } else if (tabIdx == 3) {
+            ctrls = { ctx.hEditHkRec, hBtnSetRec, hBtnClrRec,
+                      ctx.hEditHkPause, hBtnSetPause, hBtnClrPause };
+        }
+        return ctrls;
+    };
+
+    HWND hPrevFocus = GetFocus();
+    EnableWindow(parentHwnd, FALSE);
+    ShowWindow(hDlg, SW_SHOW);
+    switch_tab(&ctx, 0);
+    SetFocus(ctx.hTab);
+
+    MSG msg{};
+    while (ctx.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_ESCAPE) {
+                break;
+            }
+            if (msg.wParam == VK_SPACE) {
+                HWND hCurFocus = GetFocus();
+                if (hCurFocus) {
+                    int ctlId = GetDlgCtrlID(hCurFocus);
+                    if (ctlId == IDC_BTN_SAVE || ctlId == IDC_BTN_CANCEL || ctlId == IDC_BTN_BROWSE ||
+                        ctlId == IDC_BTN_SET_REC || ctlId == IDC_BTN_CLR_REC ||
+                        ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE) {
+                        SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(ctlId, BN_CLICKED), (LPARAM)hCurFocus);
+                        continue;
+                    }
+                }
+            }
+            if (msg.wParam == VK_RETURN) {
+                HWND hCurFocus = GetFocus();
+                if (hCurFocus) {
+                    int ctlId = GetDlgCtrlID(hCurFocus);
+                    if (ctlId == IDC_BTN_CANCEL) {
+                        ctx.running = false;
+                        break;
+                    } else if (ctlId == IDC_BTN_BROWSE || ctlId == IDC_BTN_SET_REC || ctlId == IDC_BTN_CLR_REC ||
+                               ctlId == IDC_BTN_SET_PAUSE || ctlId == IDC_BTN_CLR_PAUSE) {
+                        SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(ctlId, BN_CLICKED), (LPARAM)hCurFocus);
+                        continue;
+                    } else {
+                        // Enter anywhere else in Settings saves settings immediately and closes!
+                        SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(IDC_BTN_SAVE, BN_CLICKED), (LPARAM)hBtnSave);
+                        continue;
+                    }
+                } else {
+                    SendMessageW(hDlg, WM_COMMAND, MAKEWPARAM(IDC_BTN_SAVE, BN_CLICKED), (LPARAM)hBtnSave);
+                    continue;
+                }
+            }
+            if (msg.wParam == VK_TAB) {
+                bool shiftPressed = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                HWND hCurFocus = GetFocus();
+                int curTab = TabCtrl_GetCurSel(ctx.hTab);
+                std::vector<HWND> tabCtrls = get_tab_controls(curTab);
+
+                // Check if current focus is TabControl
+                if (hCurFocus == ctx.hTab) {
+                    if (!shiftPressed) {
+                        if (!tabCtrls.empty()) {
+                            SetFocus(tabCtrls.front());
+                        } else {
+                            SetFocus(hBtnCancel);
+                        }
+                    } else {
+                        SetFocus(hBtnSave);
+                    }
+                    continue;
+                }
+                // Check if focus is Cancel button
+                else if (hCurFocus == hBtnCancel) {
+                    if (!shiftPressed) {
+                        SetFocus(hBtnSave);
+                    } else {
+                        if (!tabCtrls.empty()) {
+                            SetFocus(tabCtrls.back());
+                        } else {
+                            SetFocus(ctx.hTab);
+                        }
+                    }
+                    continue;
+                }
+                // Check if focus is Save button
+                else if (hCurFocus == hBtnSave) {
+                    if (!shiftPressed) {
+                        SetFocus(ctx.hTab);
+                    } else {
+                        SetFocus(hBtnCancel);
+                    }
+                    continue;
+                }
+                // Check if focus is inside active tab page
+                else {
+                    HWND hTarget = hCurFocus;
+                    auto it = std::find(tabCtrls.begin(), tabCtrls.end(), hTarget);
+                    while (hTarget && hTarget != hDlg && it == tabCtrls.end()) {
+                        hTarget = GetParent(hTarget);
+                        if (hTarget) {
+                            it = std::find(tabCtrls.begin(), tabCtrls.end(), hTarget);
+                        }
+                    }
+
+                    if (it != tabCtrls.end()) {
+                        size_t idx = std::distance(tabCtrls.begin(), it);
+                        if (!shiftPressed) {
+                            if (idx + 1 < tabCtrls.size()) {
+                                SetFocus(tabCtrls[idx + 1]);
+                            } else {
+                                SetFocus(hBtnCancel);
+                            }
+                        } else {
+                            if (idx > 0) {
+                                SetFocus(tabCtrls[idx - 1]);
+                            } else {
+                                SetFocus(ctx.hTab);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+            HWND hFocus = GetFocus();
+            if (hFocus) {
+                wchar_t cls[32]{};
+                GetClassNameW(hFocus, cls, 32);
+                HWND hCombo = nullptr;
+                if (_wcsicmp(cls, L"ComboBox") == 0) {
+                    hCombo = hFocus;
+                } else {
+                    HWND hParent = GetParent(hFocus);
+                    if (hParent) {
+                        GetClassNameW(hParent, cls, 32);
+                        if (_wcsicmp(cls, L"ComboBox") == 0) {
+                            hCombo = hParent;
+                        }
+                    }
+                }
+                if (hCombo && SendMessageW(hCombo, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+            }
+        }
+
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(parentHwnd, TRUE);
+    if (hPrevFocus && IsWindow(hPrevFocus) && IsWindowVisible(hPrevFocus) && IsWindowEnabled(hPrevFocus)) {
+        SetFocus(hPrevFocus);
+    } else {
+        SetFocus(parentHwnd);
+    }
+    DestroyWindow(hDlg);
+    if (ctx.hTitleFont) DeleteObject(ctx.hTitleFont);
+    if (ctx.hSubFont) DeleteObject(ctx.hSubFont);
+    if (ctx.hPageBrush) DeleteObject(ctx.hPageBrush);
+    if (ctx.hDlgBrush) DeleteObject(ctx.hDlgBrush);
+    DeleteObject(hFont);
+    return ctx.saved;
+}
+
+} // namespace herorecorder

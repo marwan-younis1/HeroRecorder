@@ -1,0 +1,248 @@
+#pragma once
+
+#include <vector>
+#include <cstdint>
+#include <cmath>
+#include <algorithm>
+#include <cstring>
+#include "audio_types.hpp"
+
+namespace herorecorder {
+
+class AudioFormatConverter {
+public:
+    // Decodes incoming raw WASAPI bytes into normalized float32 samples [-1.0f, 1.0f]
+    static void decode_to_float(const uint8_t* rawData,
+                                uint32_t frameCount,
+                                uint16_t channels,
+                                uint16_t bitsPerSample,
+                                uint16_t validBitsPerSample,
+                                bool isFloat,
+                                std::vector<float>& outSamples) {
+        const size_t totalSamples = static_cast<size_t>(frameCount) * channels;
+        outSamples.resize(totalSamples);
+
+        if (isFloat && bitsPerSample == 32) {
+            const float* src = reinterpret_cast<const float*>(rawData);
+            std::memcpy(outSamples.data(), src, totalSamples * sizeof(float));
+        } else if (!isFloat && bitsPerSample == 16) {
+            const int16_t* src = reinterpret_cast<const int16_t*>(rawData);
+            constexpr float kScale = 1.0f / 32768.0f;
+            for (size_t i = 0; i < totalSamples; ++i) {
+                outSamples[i] = src[i] * kScale;
+            }
+        } else if (!isFloat && bitsPerSample == 24) {
+            // Packed 24-bit (3 bytes per sample)
+            constexpr float kScale = 1.0f / 8388608.0f;
+            for (size_t i = 0; i < totalSamples; ++i) {
+                size_t byteIdx = i * 3;
+                int32_t val = (static_cast<int32_t>(rawData[byteIdx]) << 8) |
+                              (static_cast<int32_t>(rawData[byteIdx + 1]) << 16) |
+                              (static_cast<int32_t>(rawData[byteIdx + 2]) << 24);
+                // Shift down arithmetic to preserve sign
+                val >>= 8;
+                outSamples[i] = val * kScale;
+            }
+        } else if (!isFloat && bitsPerSample == 32) {
+            const int32_t* src = reinterpret_cast<const int32_t*>(rawData);
+            // In standard WASAPI extensible format, 24 valid bits in 32-bit container
+            // are packed in the most significant 24 bits (left-aligned).
+            // Dividing by 2^31 (2147483648.0f) normalizes the range [-1.0, 1.0].
+            (void)validBitsPerSample;
+            constexpr float kScale = 1.0f / 2147483648.0f;
+            for (size_t i = 0; i < totalSamples; ++i) {
+                outSamples[i] = src[i] * kScale;
+            }
+        } else {
+            // Fallback: fill silence
+            std::fill(outSamples.begin(), outSamples.end(), 0.0f);
+        }
+
+        // Clamp to prevent out-of-range floats from crashing downstream DACs
+        for (size_t i = 0; i < totalSamples; ++i) {
+            outSamples[i] = std::clamp(outSamples[i], -1.0f, 1.0f);
+        }
+    }
+
+    // Remaps multi-channel or mono audio to standard stereo (2 channels)
+    static void convert_channels_to_stereo(const float* inSamples,
+                                           uint32_t frameCount,
+                                           uint16_t inChannels,
+                                           std::vector<float>& outStereo) {
+        outStereo.resize(static_cast<size_t>(frameCount) * 2);
+
+        if (inChannels == 1) {
+            // Mono -> Stereo (duplicate to both channels)
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                float val = inSamples[i];
+                outStereo[i * 2]     = val;
+                outStereo[i * 2 + 1] = val;
+            }
+        } else if (inChannels == 2) {
+            // Stereo -> Stereo (direct copy)
+            std::memcpy(outStereo.data(), inSamples, frameCount * 2 * sizeof(float));
+        } else if (inChannels == 6) {
+            // Standard 5.1 Surround ITU Downmix
+            // [0]=L, [1]=R, [2]=C, [3]=LFE, [4]=Ls/BL, [5]=Rs/BR
+            constexpr float kCenterScale = 0.7071f;
+            constexpr float kSurroundScale = 0.7071f;
+            constexpr float kNorm51 = 1.0f / (1.0f + kCenterScale + kSurroundScale);
+
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                const float* frame = &inSamples[i * inChannels];
+                float l = frame[0];
+                float r = frame[1];
+                float c = frame[2];
+                float ls = frame[4];
+                float rs = frame[5];
+
+                float outL = (l + c * kCenterScale + ls * kSurroundScale) * kNorm51;
+                float outR = (r + c * kCenterScale + rs * kSurroundScale) * kNorm51;
+                outStereo[i * 2]     = std::clamp(outL, -1.0f, 1.0f);
+                outStereo[i * 2 + 1] = std::clamp(outR, -1.0f, 1.0f);
+            }
+        } else if (inChannels == 8) {
+            // Standard 7.1 Surround ITU Downmix
+            // [0]=FL, [1]=FR, [2]=FC, [3]=LFE, [4]=BL, [5]=BR, [6]=SL, [7]=SR
+            // Preserves Side Left (6) and Side Right (7) channels along with Back Surrounds
+            constexpr float kCenterScale = 0.7071f;
+            constexpr float kBackScale = 0.7071f;
+            constexpr float kSideScale = 0.7071f;
+            constexpr float kNorm71 = 1.0f / (1.0f + kCenterScale + kBackScale + kSideScale);
+
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                const float* frame = &inSamples[i * inChannels];
+                float fl = frame[0];
+                float fr = frame[1];
+                float fc = frame[2];
+                float bl = frame[4];
+                float br = frame[5];
+                float sl = frame[6];
+                float sr = frame[7];
+
+                float outL = (fl + fc * kCenterScale + bl * kBackScale + sl * kSideScale) * kNorm71;
+                float outR = (fr + fc * kCenterScale + br * kBackScale + sr * kSideScale) * kNorm71;
+                outStereo[i * 2]     = std::clamp(outL, -1.0f, 1.0f);
+                outStereo[i * 2 + 1] = std::clamp(outR, -1.0f, 1.0f);
+            }
+        } else if (inChannels >= 3) {
+            // Safe generalized downmix for 3, 4, 5, 7 or >8 channels
+            float norm = 1.0f / (1.0f + (inChannels - 2) * 0.7071f);
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                const float* frame = &inSamples[i * inChannels];
+                float leftSum = frame[0];
+                float rightSum = frame[1];
+                float centerWeight = 0.7071f;
+                leftSum += frame[2] * centerWeight;
+                rightSum += frame[2] * centerWeight;
+
+                for (uint16_t ch = 3; ch < inChannels; ++ch) {
+                    if (ch % 2 == 1) {
+                        rightSum += frame[ch] * 0.7071f;
+                    } else {
+                        leftSum += frame[ch] * 0.7071f;
+                    }
+                }
+                outStereo[i * 2]     = std::clamp(leftSum * norm, -1.0f, 1.0f);
+                outStereo[i * 2 + 1] = std::clamp(rightSum * norm, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+class AudioResampler {
+public:
+    AudioResampler(uint32_t srcRate = 48000, uint32_t dstRate = 48000, uint16_t channels = 2)
+        : srcRate_(srcRate), dstRate_(dstRate), channels_(channels), phase_(0.0) {
+        prevSample_.assign(channels, 0.0f);
+    }
+
+    void reset(uint32_t srcRate, uint32_t dstRate, uint16_t channels) {
+        srcRate_ = srcRate;
+        dstRate_ = dstRate;
+        channels_ = channels;
+        phase_ = 0.0;
+        prevSample_.assign(channels, 0.0f);
+        useCustomRatio_ = false;
+        customRatio_ = 1.0;
+    }
+
+    void set_custom_ratio(double ratio) noexcept {
+        if (ratio > 0.0) {
+            customRatio_ = ratio;
+            useCustomRatio_ = true;
+        }
+    }
+
+    void clear_custom_ratio() noexcept {
+        useCustomRatio_ = false;
+    }
+
+    double get_current_ratio() const noexcept {
+        return useCustomRatio_ ? customRatio_ : (static_cast<double>(srcRate_) / static_cast<double>(dstRate_));
+    }
+
+    // High quality linear-cubic continuous resampler with exact phase preservation
+    void process(const float* inSamples, uint32_t inFrames, std::vector<float>& outSamples) {
+        if (inFrames == 0) {
+            outSamples.clear();
+            return;
+        }
+
+        if (!useCustomRatio_ && srcRate_ == dstRate_) {
+            outSamples.assign(inSamples, inSamples + inFrames * channels_);
+            return;
+        }
+
+        const double ratio = get_current_ratio();
+        // Estimate output frames
+        const uint32_t estimatedOutFrames = static_cast<uint32_t>(std::ceil((inFrames - phase_) / ratio)) + 2;
+        outSamples.clear();
+        outSamples.reserve(estimatedOutFrames * channels_);
+
+        double currentSrcPos = phase_;
+
+        while (currentSrcPos < inFrames) {
+            uint32_t idx0 = static_cast<uint32_t>(std::floor(currentSrcPos));
+            double frac = currentSrcPos - idx0;
+
+            for (uint16_t ch = 0; ch < channels_; ++ch) {
+                float s0 = (idx0 == 0) ? prevSample_[ch] : inSamples[(idx0 - 1) * channels_ + ch];
+                float s1 = inSamples[idx0 * channels_ + ch];
+                float s2 = ((idx0 + 1) < inFrames) ? inSamples[(idx0 + 1) * channels_ + ch] : s1;
+                float s3 = ((idx0 + 2) < inFrames) ? inSamples[(idx0 + 2) * channels_ + ch] : s2;
+
+                // Hermite cubic interpolation for high audio fidelity
+                float c0 = s1;
+                float c1 = 0.5f * (s2 - s0);
+                float c2 = s0 - 2.5f * s1 + 2.0f * s2 - 0.5f * s3;
+                float c3 = 0.5f * (s3 - s0) + 1.5f * (s1 - s2);
+                float interpolated = ((c3 * static_cast<float>(frac) + c2) * static_cast<float>(frac) + c1) * static_cast<float>(frac) + c0;
+
+                outSamples.push_back(std::clamp(interpolated, -1.0f, 1.0f));
+            }
+
+            currentSrcPos += ratio;
+        }
+
+        // Store residual phase and last frame for seamless continuous streaming across buffer boundaries
+        phase_ = currentSrcPos - inFrames;
+        if (phase_ < 0.0) {
+            phase_ = 0.0;
+        }
+        for (uint16_t ch = 0; ch < channels_; ++ch) {
+            prevSample_[ch] = inSamples[(inFrames - 1) * channels_ + ch];
+        }
+    }
+
+private:
+    uint32_t srcRate_;
+    uint32_t dstRate_;
+    uint16_t channels_;
+    double phase_{0.0};
+    std::vector<float> prevSample_;
+    bool useCustomRatio_{false};
+    double customRatio_{1.0};
+};
+
+} // namespace herorecorder

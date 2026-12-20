@@ -1,0 +1,52 @@
+HeroRecorder Third-Party Notices
+================================
+
+1. RNNoise (Mozilla / Xiph.Org Foundation)
+------------------------------------------
+HeroRecorder's neural voice denoising builds on RNNoise by Jean-Marc Valin
+(Mozilla / Xiph.Org Foundation), licensed under the BSD-3-Clause license:
+
+Copyright (c) 2018, Jean-Marc Valin
+Copyright (c) 2017-2018, Mozilla
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE FOUNDATION OR
+CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DELEGATIONS, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+
+2. Prebuilt win-rnnoise VST2 Plugin (rnnoise_stereo.dll)
+--------------------------------------------------------
+Note: rnnoise_stereo.dll is a prebuilt win-rnnoise VST2 plugin whose own
+license and Steinberg VST2 SDK redistribution terms were not verified.
+Anyone redistributing rnnoise_stereo.dll must independently verify its
+license and VST2 SDK terms or remove rnnoise_stereo.dll (HeroRecorder
+automatically falls back to its built-in noise gate when the DLL is absent).
+
+
+3. NVDA Controller Client
+-------------------------
+HeroRecorder loads nvdaControllerClient64.dll (or nvdaControllerClient32.dll)
+dynamically at runtime via LoadLibraryW when available on the user's system.
+No NVDA controller client binary is bundled with HeroRecorder.
