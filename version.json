@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "version": "3.0.0",
+  "channel": "stable",
+  "released": "2026-12-20",
+  "minimum_supported": "3.0.0",
+  "notes_url": "https://github.com/marwan-younis1/HeroRecorder/releases/tag/v3.0.0",
+  "assets": {
+    "installer": {
+      "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.0/HeroRecorder_Setup_v3.0.0.exe",
+      "sha256": "",
+      "size": 0
+    },
+    "portable": {
+      "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.0/HeroRecorder_Portable_v3.0.0.zip",
+      "sha256": "",
+      "size": 0
+    }
+  }
+}
