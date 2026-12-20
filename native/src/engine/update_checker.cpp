@@ -431,7 +431,7 @@ UpdateCheckResult evaluate_update_manifest(const UpdateManifest& manifest,
             res.status = UpdateCheckStatus::UpdateRequired;
             res.manifest = manifest;
             res.shouldAnnounce = true;
-            res.announcement = L"Update available, version " + manifest.version + L". Press Ctrl+Shift+U to review.";
+            res.announcement = L"Update required, version " + manifest.version + L".";
             return res;
         }
     }
@@ -449,7 +449,7 @@ UpdateCheckResult evaluate_update_manifest(const UpdateManifest& manifest,
         res.status = UpdateCheckStatus::UpdateAvailable;
         res.manifest = manifest;
         res.shouldAnnounce = true;
-        res.announcement = L"Update available, version " + manifest.version + L". Press Ctrl+Shift+U to review.";
+        res.announcement = L"Update available, version " + manifest.version + L".";
         return res;
     }
 
@@ -618,7 +618,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     std::wstring host, pathAndQuery;
     INTERNET_PORT port = 0;
     if (asset.url.empty() || !crack_https_url(asset.url, host, port, pathAndQuery)) {
-        res.message = L"Download failed. Invalid download address. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -633,7 +633,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
                                        WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
     if (!hSession.h) {
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -641,7 +641,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
 
     ScopedWinHttp hConnect(WinHttpConnect(hSession.h, host.c_str(), port, 0));
     if (!hConnect.h) {
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -650,7 +650,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
                                               WINHTTP_DEFAULT_ACCEPT_TYPES,
                                               WINHTTP_FLAG_SECURE));
     if (!hRequest.h) {
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -664,7 +664,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     if (!WinHttpSendRequest(hRequest.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hRequest.h, nullptr)) {
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -673,7 +673,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     if (!WinHttpQueryHeaders(hRequest.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX) ||
         statusCode != 200) {
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -688,7 +688,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
 
     std::ofstream outFile(outPath, std::ios::binary | std::ios::trunc);
     if (!outFile.is_open()) {
-        res.message = L"Download failed. Could not create file in Downloads folder.";
+        res.message = L"Download failed, could not create file.";
         return res;
     }
 
@@ -723,7 +723,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
 
     if (!ioOk || downloaded == 0) {
         DeleteFileW(res.savedPath.c_str());
-        res.message = L"Download failed. Nothing was installed.";
+        res.message = L"Download failed.";
         return res;
     }
 
@@ -743,12 +743,12 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
         res.ok = true;
         res.verified = false;
         res.noExpectedDigest = true;
-        res.message = L"Download complete, but it could not be verified because no checksum was provided.";
+        res.message = L"Download could not be verified.";
     } else {
         DeleteFileW(res.savedPath.c_str());
         res.ok = false;
         res.digestMismatch = true;
-        res.message = L"Download was damaged and has been deleted. Nothing was installed.";
+        res.message = L"Download damaged, file deleted.";
     }
 
     return res;

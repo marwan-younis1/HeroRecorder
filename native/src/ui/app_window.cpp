@@ -800,8 +800,7 @@ void AppWindow::create_controls() {
     SendMessageW(hComboCapture_, CB_ADDSTRING, 0, (LPARAM)L"All system audio");
     SendMessageW(hComboCapture_, CB_ADDSTRING, 0, (LPARAM)L"Specific apps");
     SendMessageW(hComboCapture_, CB_SETCURSEL, (settings_.captureScope == L"apps") ? 1 : 0, 0);
-    AccessibilityManager::instance().set_accessible_name(
-        hComboCapture_, L"Capture, All system audio or Specific apps");
+    AccessibilityManager::instance().set_accessible_name(hComboCapture_, L"Capture");
 
     hListCaptureApps_ = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                         WS_CHILD | WS_TABSTOP |
@@ -816,8 +815,7 @@ void AppWindow::create_controls() {
         ListView_InsertColumn(hListCaptureApps_, 0, &lvc);
     }
     if (is_process_loopback_runtime_supported()) {
-        AccessibilityManager::instance().set_accessible_name(
-            hListCaptureApps_, L"Specific apps list. Use Up and Down to move, Space to check or uncheck up to 6 apps.");
+        AccessibilityManager::instance().set_accessible_name(hListCaptureApps_, L"Specific apps");
     } else {
         AccessibilityManager::instance().set_accessible_name(
             hListCaptureApps_, L"Specific apps list, unavailable on this Windows version");
@@ -1072,18 +1070,17 @@ void AppWindow::on_capture_scope_changed() {
         }
         if (ticked == 0) {
             AccessibilityManager::instance().speak(
-                L"Specific apps. 0 apps ticked. Will fall back to recording all system audio.", hWnd_);
+                L"Specific apps, none ticked, system audio.", hWnd_);
         } else {
             AccessibilityManager::instance().speak(
-                L"Specific apps. " + std::to_wstring(ticked) +
+                L"Specific apps, " + std::to_wstring(ticked) +
                 (ticked == 1 ? L" app ticked." : L" apps ticked."), hWnd_);
         }
     } else {
         settings_.captureScope = L"system";
         settings_.save();
         update_capture_apps_layout();
-        AccessibilityManager::instance().speak(
-            L"All system audio. Will record everything the system plays.", hWnd_);
+        AccessibilityManager::instance().speak(L"All system audio.", hWnd_);
     }
 }
 
@@ -2126,21 +2123,19 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     }
                     if (!is_process_loopback_runtime_supported()) {
                         AccessibilityManager::instance().speak(
-                            L"Capture, Specific apps. Options: All system audio, Specific apps. " +
-                            std::wstring(per_app_unavailable_message()), hWnd_);
+                            L"Capture, Specific apps, unavailable.", hWnd_);
                     } else if (ticked == 0) {
                         AccessibilityManager::instance().speak(
-                            L"Capture, Specific apps, 0 apps ticked, will fall back to recording all system audio. Options: All system audio, Specific apps.",
+                            L"Capture, Specific apps, none ticked, system audio.",
                             hWnd_);
                     } else {
                         AccessibilityManager::instance().speak(
                             L"Capture, Specific apps, " + std::to_wstring(ticked) +
-                            (ticked == 1 ? L" app ticked" : L" apps ticked") +
-                            L". Options: All system audio, Specific apps.", hWnd_);
+                            (ticked == 1 ? L" app ticked." : L" apps ticked."), hWnd_);
                     }
                 } else {
                     AccessibilityManager::instance().speak(
-                        L"Capture, All system audio. Options: All system audio, Specific apps.", hWnd_);
+                        L"Capture, All system audio.", hWnd_);
                 }
             }
             return 0;
@@ -2235,7 +2230,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         }
                         if (oldCheck == 1 && newCheck == 2 && checkedNow >= kMaxPerAppClients) {
                             AccessibilityManager::instance().speak(
-                                L"Six apps selected, the maximum. Clear one before adding another.",
+                                L"Six apps selected, the maximum.",
                                 hWnd_);
                             return TRUE;
                         }
@@ -2267,7 +2262,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             AccessibilityManager::instance().speak(label + L", checked", hWnd_);
                         } else if (settings_.captureApps.empty()) {
                             AccessibilityManager::instance().speak(
-                                label + L", not checked. No apps ticked; will fall back to recording all system audio.",
+                                label + L", not checked. None ticked, system audio.",
                                 hWnd_);
                         } else {
                             AccessibilityManager::instance().speak(label + L", not checked", hWnd_);
@@ -2403,12 +2398,12 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 hasPendingUpdate_ = true;
                 show_update_prompt();
             } else if (res.status == UpdateCheckStatus::NoUpdate) {
-                std::wstring msgText = L"HeroRecorder is up to date (version " +
-                                       std::wstring(kAppCurrentVersion) + L").";
+                std::wstring msgText = L"Up to date, version " +
+                                       std::wstring(kAppCurrentVersion) + L".";
                 AccessibilityManager::instance().speak(msgText, hWnd_);
                 MessageBoxW(hWnd_, msgText.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
             } else {
-                std::wstring msgText = L"Unable to check for updates right now.";
+                std::wstring msgText = L"Unable to check for updates.";
                 AccessibilityManager::instance().speak(msgText, hWnd_);
                 MessageBoxW(hWnd_, msgText.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
             }
@@ -2420,7 +2415,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (!isShuttingDown_) {
             int pct = static_cast<int>(wParam);
             AccessibilityManager::instance().speak(
-                L"Download " + std::to_wstring(pct) + L" percent", hWnd_);
+                std::to_wstring(pct) + L" percent", hWnd_);
         }
         return 0;
     }
@@ -2953,8 +2948,7 @@ void AppWindow::start_update_check(bool isManual) {
     }
     if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) {
         if (isManual) {
-            AccessibilityManager::instance().speak(
-                L"Stop the current recording before checking for updates.", hWnd_);
+            AccessibilityManager::instance().speak(L"Recording in progress.", hWnd_);
         }
         return;
     }
@@ -3030,15 +3024,12 @@ void AppWindow::show_update_prompt() {
 
     std::wstring bodyText;
     if (pendingUpdateRequired_) {
-        bodyText = L"HeroRecorder version " + pendingUpdate_.version +
-                   L" is required because your current version (" + std::wstring(kAppCurrentVersion) +
-                   L") is below the minimum supported version.";
+        bodyText = L"Update required, version " + pendingUpdate_.version + L".";
     } else {
-        bodyText = L"HeroRecorder version " + pendingUpdate_.version +
-                   L" is available. You are running version " + std::wstring(kAppCurrentVersion) + L".";
+        bodyText = L"Update available, version " + pendingUpdate_.version + L".";
     }
     if (!pendingUpdate_.notesUrl.empty()) {
-        bodyText += L"\r\nRelease notes: " + pendingUpdate_.notesUrl;
+        bodyText += L"\r\n" + pendingUpdate_.notesUrl;
     }
 
     HWND hLbl = CreateWindowExW(0, L"STATIC", bodyText.c_str(),
@@ -3078,10 +3069,8 @@ void AppWindow::show_update_prompt() {
     else SetFocus(hBtnLater);
 
     std::wstring openSpeech = pendingUpdateRequired_
-        ? (L"Update required, version " + pendingUpdate_.version +
-           L". Download installer, Download portable, Skip this version, or Later.")
-        : (L"Update available, version " + pendingUpdate_.version +
-           L". Download installer, Download portable, Skip this version, or Later.");
+        ? (L"Update required, version " + pendingUpdate_.version + L".")
+        : (L"Update available, version " + pendingUpdate_.version + L".");
     AccessibilityManager::instance().speak(openSpeech, hDlg);
 
     MSG msg{};

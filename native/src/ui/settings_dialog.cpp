@@ -315,14 +315,12 @@ void update_capture_apps_status(DialogContext* ctx) {
     }
     size_t checked = count_checked_apps(ctx);
     if (ctx->captureAppRows.empty()) {
-        SetWindowTextW(ctx->hLblAppsStatus,
-                       L"No running apps with audio sessions found. All system audio will be captured.");
+        SetWindowTextW(ctx->hLblAppsStatus, L"No running audio apps, system audio.");
     } else if (checked == 0) {
-        SetWindowTextW(ctx->hLblAppsStatus,
-                       L"No apps checked. All system audio will be captured.");
+        SetWindowTextW(ctx->hLblAppsStatus, L"None ticked, system audio.");
     } else {
         std::wstring msg = std::to_wstring(checked) + L" of " + std::to_wstring(kMaxPerAppClients) +
-                           (checked == 1 ? L" app selected for capture." : L" apps selected for capture.");
+                           L" selected.";
         SetWindowTextW(ctx->hLblAppsStatus, msg.c_str());
     }
 }
@@ -371,15 +369,15 @@ void announce_capture_apps_page_open(DialogContext* ctx) {
     size_t checked = count_checked_apps(ctx);
     if (ctx->captureAppRows.empty()) {
         AccessibilityManager::instance().speak(
-            L"Capture apps. No running apps with audio sessions found. All system audio will be captured.",
+            L"Capture apps, none running, system audio.",
             ctx->hDlg);
     } else if (checked == 0) {
         AccessibilityManager::instance().speak(
-            L"Capture apps. No apps checked. All system audio will be captured.",
+            L"Capture apps, none ticked, system audio.",
             ctx->hDlg);
     } else {
-        std::wstring msg = L"Capture apps. " + std::to_wstring(checked) +
-                           (checked == 1 ? L" app selected." : L" apps selected.");
+        std::wstring msg = L"Capture apps, " + std::to_wstring(checked) +
+                           (checked == 1 ? L" app ticked." : L" apps ticked.");
         AccessibilityManager::instance().speak(msg, ctx->hDlg);
     }
 }
@@ -427,7 +425,7 @@ std::wstring show_key_capture_dialog(HWND parentHwnd) {
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                               DEFAULT_PITCH, L"Segoe UI");
 
-    HWND hPrompt = CreateWindowExW(0, L"STATIC", L"Press the desired key combination...\n(e.g., Ctrl + Shift + R or F9)",
+    HWND hPrompt = CreateWindowExW(0, L"STATIC", L"Shortcut key:",
                                   WS_CHILD | WS_VISIBLE | SS_CENTER,
                                   20, 20, 320, 45, hKeyDlg, nullptr, nullptr, nullptr);
     SendMessageW(hPrompt, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -441,7 +439,7 @@ std::wstring show_key_capture_dialog(HWND parentHwnd) {
     HWND hPrevFocus = GetFocus();
     EnableWindow(parentHwnd, FALSE);
     SetFocus(hKeyDlg);
-    AccessibilityManager::instance().speak(L"Press your desired shortcut keys now", hKeyDlg);
+    AccessibilityManager::instance().speak(L"Listening for shortcut", hKeyDlg);
 
     MSG msg{};
     while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -744,7 +742,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
                         }
                         if (oldCheck == 1 && newCheck == 2 && count_checked_apps(ctx) >= kMaxPerAppClients) {
                             AccessibilityManager::instance().speak(
-                                L"Six apps selected, the maximum. Clear one before adding another.",
+                                L"Six apps selected, the maximum.",
                                 ctx->hDlg);
                             return TRUE;
                         }
@@ -1524,8 +1522,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     lvc.cx = 588;
     ListView_InsertColumn(ctx.hListApps, 0, &lvc);
     if (ctx.perAppSupported) {
-        AccessibilityManager::instance().set_accessible_name(
-            ctx.hListApps, L"Capture apps list. Use Up and Down to move, Space to check or uncheck up to 6 apps.");
+        AccessibilityManager::instance().set_accessible_name(ctx.hListApps, L"Capture apps");
     } else {
         AccessibilityManager::instance().set_accessible_name(
             ctx.hListApps, L"Capture apps list, unavailable on this Windows version");
@@ -1555,16 +1552,16 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     SendMessageW(ctx.hSpinMicDelay, UDM_SETPOS32, 0, clampedDelay);
     AccessibilityManager::instance().set_accessible_name(
         ctx.hEditMicDelay,
-        L"Microphone delay while capturing apps, in milliseconds, measured per device, 0 turns it off");
+        L"Microphone delay while capturing apps");
     AccessibilityManager::instance().set_accessible_name(
         ctx.hSpinMicDelay,
-        L"Microphone delay while capturing apps, in milliseconds, measured per device, 0 turns it off");
+        L"Microphone delay while capturing apps");
     std::wstring delayAccVal = std::to_wstring(clampedDelay) + L" milliseconds";
     AccessibilityManager::instance().set_accessible_value(ctx.hEditMicDelay, delayAccVal);
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinMicDelay, delayAccVal);
 
     ctx.hHintMicDelay = CreateWindowExW(0, L"STATIC",
-                                        L"Measured per device in milliseconds (0 to 500). Set to 0 to turn off.",
+                                        L"0 to 500 ms. 0 turns it off.",
                                         WS_CHILD | WS_VISIBLE,
                                         20, 332, 616, 36, ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 

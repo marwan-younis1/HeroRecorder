@@ -1926,7 +1926,7 @@ void test_updater_engine_and_persistence() {
         auto rAvail = evaluate_update_manifest(m, L"3.0.9", L"", false);
         assert(rAvail.status == UpdateCheckStatus::UpdateAvailable);
         assert(rAvail.shouldAnnounce);
-        assert(rAvail.announcement == L"Update available, version 3.0.10. Press Ctrl+Shift+U to review.");
+        assert(rAvail.announcement == L"Update available, version 3.0.10.");
 
         auto rSkipped = evaluate_update_manifest(m, L"3.0.9", L"3.0.10", false);
         assert(rSkipped.status == UpdateCheckStatus::NoUpdate);
