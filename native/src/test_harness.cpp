@@ -2019,6 +2019,92 @@ void test_updater_engine_and_persistence() {
     std::cout << "PASSED\n";
 }
 
+void test_long_recording_drift_and_continuity() {
+    std::cout << "[TEST] Click-Free Fixed-Output Drift Resampler & 1-Hour PI Stability... ";
+    const uint32_t sr = 48000;
+    const uint32_t kChunkFrames = 480;
+
+    // 1. Click-free sine wave continuity across 200 chunks at +/-1000 ppm (0.1%)
+    for (double testRatio : { 0.999, 1.0, 1.001 }) {
+        AudioResampler r(sr, sr, 2);
+        r.set_custom_ratio(testRatio);
+        std::vector<float> fifo;
+        fifo.reserve(kChunkFrames * 4);
+        std::vector<float> out(kChunkFrames * 2, 0.0f);
+
+        uint64_t srcIdx = 0;
+        float prevOutL = 0.0f;
+        bool hasPrev = false;
+        float maxStep = 0.0f;
+        const double freq = 440.0;
+        const double twoPi = 6.28318530717958647692;
+
+        for (int chunk = 0; chunk < 200; ++chunk) {
+            uint32_t req = r.required_input_frames(kChunkFrames);
+            size_t have = fifo.size() / 2;
+            while (have < req) {
+                float s = static_cast<float>(0.8 * std::sin(twoPi * freq * static_cast<double>(srcIdx) / sr));
+                fifo.push_back(s);
+                fifo.push_back(s);
+                ++srcIdx;
+                ++have;
+            }
+            r.process_fixed_output(fifo, kChunkFrames, out.data());
+            for (uint32_t i = 0; i < kChunkFrames; ++i) {
+                float cur = out[i * 2];
+                if (hasPrev) {
+                    float d = std::abs(cur - prevOutL);
+                    if (d > maxStep) maxStep = d;
+                }
+                prevOutL = cur;
+                hasPrev = true;
+            }
+        }
+        // Max analytical step of 0.8 * sin(2*pi*440/48000) is ~0.0461.
+        // Any zero-fill or dropped frame would jump by >0.15..0.8.
+        assert(maxStep < 0.06f);
+    }
+
+    // 2. Simulated 1-hour recording (360,000 chunks of 10 ms) at +100 ppm and -100 ppm:
+    // Occupancy must stay bounded within [5 ms, 50 ms] and never grow over the hour.
+    const size_t targetFrames = kChunkFrames * 3; // 30 ms pre-pull (20 ms post-pull)
+    const size_t tolFrames = kChunkFrames;        // +/-10 ms
+    for (int ppm : { -100, 100 }) {
+        double bufFrames = static_cast<double>(targetFrames - kChunkFrames); // 20 ms post-pull initial
+        double integralTerm = 0.0;
+        double smoothedRatio = 1.0;
+        const double prodPerChunk = static_cast<double>(kChunkFrames) * (1.0 + ppm * 1e-6);
+        double minBuf = bufFrames;
+        double maxBuf = bufFrames;
+
+        for (int chunk = 0; chunk < 360000; ++chunk) {
+            bufFrames += prodPerChunk;
+
+            double errFrames = 0.0;
+            if (bufFrames > static_cast<double>(targetFrames + tolFrames)) {
+                errFrames = bufFrames - static_cast<double>(targetFrames + tolFrames);
+            } else if (bufFrames < static_cast<double>(targetFrames - tolFrames)) {
+                errFrames = -(static_cast<double>(targetFrames - tolFrames) - bufFrames);
+            }
+
+            const double normErr = errFrames / static_cast<double>(targetFrames);
+            const double pTerm = std::clamp(normErr * 0.002, -0.002, 0.002);
+            integralTerm = std::clamp(integralTerm + normErr * 0.000002, -0.001, 0.001);
+            const double targetRatio = std::clamp(1.0 + pTerm + integralTerm, 0.998, 1.002);
+            smoothedRatio = smoothedRatio * 0.98 + targetRatio * 0.02;
+
+            bufFrames -= static_cast<double>(kChunkFrames) * smoothedRatio;
+            if (bufFrames < minBuf) minBuf = bufFrames;
+            if (bufFrames > maxBuf) maxBuf = bufFrames;
+        }
+        assert(minBuf >= static_cast<double>(kChunkFrames / 2)); // >= 5 ms (never starves!)
+        assert(maxBuf <= static_cast<double>(kChunkFrames * 5)); // <= 50 ms over full hour
+        assert(std::abs(smoothedRatio - (1.0 + ppm * 1e-6)) < 0.0002);
+    }
+
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << std::unitbuf;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -2039,6 +2125,7 @@ int main() {
     test_post_process_conversion();
     test_system_only_silence_timeline();
     test_clock_drift_compensation();
+    test_long_recording_drift_and_continuity();
     test_device_enumeration();
     test_com_notification_client_lifetime();
     test_rnnoise_multi_samplerate();

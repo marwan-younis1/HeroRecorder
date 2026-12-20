@@ -372,10 +372,14 @@ void AudioPipeline::mixer_thread_proc() {
     std::vector<float> mixBlock(kChunkSamples, 0.0f);
     std::vector<float> micBlock(kChunkSamples, 0.0f);
     std::vector<float> sysBlock(kChunkSamples, 0.0f);
-    std::vector<float> sysResampleOut;
-    sysResampleOut.reserve(kChunkSamples * 2);
+    std::vector<float> sysInputFifo;
+    sysInputFifo.reserve(kChunkSamples * 4);
+    std::vector<float> rawSys;
+    rawSys.reserve(kChunkSamples * 4);
+    std::vector<float> dropScratch;
+    dropScratch.reserve(kChunkSamples * 16);
     std::vector<float> perAppScratch;
-    perAppScratch.reserve(kChunkSamples * 2);
+    perAppScratch.reserve(kChunkSamples * 4);
 
     const bool usePerApp = perAppActive_ && perAppCount_ > 0;
     std::array<LockFreeAudioBuffer<131072>*, kMaxPerAppClients> perAppBufPtrs{};
@@ -387,10 +391,16 @@ void AudioPipeline::mixer_thread_proc() {
         perAppMicDelayLine.configure(currentSettings_.perAppMicDelayMs, sr);
     }
 
-    // Dynamic adaptive drift compensation parameters (Mic + System mode)
-    const size_t targetOccupancySamples = (sr / 10) * 2; // 100ms
-    const size_t toleranceSamples = (sr * 3 / 100) * 2;   // 30ms tolerance
+    // Adaptive PI drift compensation parameters (Mic + System mode):
+    // Target 30 ms pre-pull occupancy (= 20 ms remaining after each 10 ms pull) with +/-10 ms deadband
+    // ([20 ms, 40 ms] pre-pull = [10 ms, 30 ms] post-pull) so the buffer never starves to 0 ms,
+    // startup stays well-behaved, and long-term crystal drift stays bounded over multi-hour sessions.
+    const size_t targetOccupancyFrames = kChunkFrames * 3; // 30 ms pre-pull (20 ms post-pull)
+    const size_t toleranceFrames = kChunkFrames;           // +/-10 ms deadband
+    const size_t targetOccupancySamples = targetOccupancyFrames * 2;
+    double integralTerm = 0.0;
     double smoothedRatio = 1.0;
+    bool wasPaused = false;
 
     while (isStreamingActive_.load(std::memory_order_relaxed)) {
         // OBS Studio Hardware-Driven Wait: Pure event wait on incoming audio packets
@@ -438,8 +448,27 @@ void AudioPipeline::mixer_thread_proc() {
         }
 
         if (isStreamingPaused_.load(std::memory_order_relaxed)) {
+            // Drain any residual pre-pause frames from the consumer side (SPSC-safe)
+            // so resume starts cleanly aligned without stale pre-pause audio.
+            auto drain_buf = [&](LockFreeAudioBuffer<131072>& rb) {
+                while (rb.available_read() > 0) {
+                    if (rb.read(dropScratch.data(), dropScratch.capacity()) == 0) break;
+                }
+            };
+            if (dropScratch.size() < kChunkSamples) dropScratch.resize(kChunkSamples, 0.0f);
+            drain_buf(micRingBuffer_);
+            drain_buf(sysRingBuffer_);
+            for (size_t c = 0; c < perAppCount_; ++c) {
+                drain_buf(perAppRingBuffers_[c]);
+            }
+            if (!wasPaused) {
+                sysInputFifo.clear();
+                perAppMicDelayLine.clear();
+                wasPaused = true;
+            }
             continue;
         }
+        wasPaused = false;
 
         float micGain = liveMicGain_.load(std::memory_order_relaxed);
         float sysGain = liveSysGain_.load(std::memory_order_relaxed);
@@ -473,66 +502,61 @@ void AudioPipeline::mixer_thread_proc() {
                             size_t cAvail = perAppRingBuffers_[c].available_read();
                             if (cAvail > 104857) {
                                 size_t excess = ((cAvail - targetOccupancySamples) / 2) * 2;
-                                if (perAppScratch.size() < excess) perAppScratch.resize(excess);
-                                size_t dropped = perAppRingBuffers_[c].read(perAppScratch.data(), excess);
+                                if (dropScratch.size() < excess) dropScratch.resize(excess);
+                                size_t dropped = perAppRingBuffers_[c].read(dropScratch.data(), excess);
                                 driftDrops_.fetch_add(dropped / 2, std::memory_order_relaxed);
                             }
                         }
 
-                        uint32_t neededInFrames = static_cast<uint32_t>(std::round(kChunkFrames * smoothedRatio));
-                        size_t neededInSamples = static_cast<size_t>(neededInFrames) * 2;
-                        std::vector<float> rawSys(neededInSamples, 0.0f);
+                        sysDriftResampler_.set_custom_ratio(smoothedRatio);
+                        const uint32_t reqTotalFrames = sysDriftResampler_.required_input_frames(static_cast<uint32_t>(kChunkFrames));
+                        const size_t bufferedFrames = sysInputFifo.size() / 2;
+                        const size_t pullFrames = (reqTotalFrames > bufferedFrames) ? (reqTotalFrames - bufferedFrames) : 0;
 
-                        size_t framesSummed = sum_client_audio_buffers(
-                            perAppBufPtrs.data(), perAppCount_, neededInFrames, rawSys.data(), perAppScratch);
-                        totalSysFrames_.fetch_add(framesSummed, std::memory_order_relaxed);
-
-                        if (framesSummed < neededInFrames) {
-                            driftInserts_.fetch_add(neededInFrames - framesSummed, std::memory_order_relaxed);
+                        size_t framesSummed = 0;
+                        if (pullFrames > 0) {
+                            const size_t pullSamples = pullFrames * 2;
+                            if (rawSys.size() < pullSamples) rawSys.resize(pullSamples, 0.0f);
+                            framesSummed = sum_client_audio_buffers(
+                                perAppBufPtrs.data(), perAppCount_, pullFrames, rawSys.data(), perAppScratch);
+                            totalSysFrames_.fetch_add(framesSummed, std::memory_order_relaxed);
+                            if (framesSummed < pullFrames) {
+                                driftInserts_.fetch_add(pullFrames - framesSummed, std::memory_order_relaxed);
+                            }
+                            sysInputFifo.insert(sysInputFifo.end(), rawSys.begin(), rawSys.begin() + pullSamples);
                         }
 
-                        // Drive drift controller from the frames actually summed per 10ms chunk
-                        // (not from the fullest client buffer).
-                        double targetRatio = 1.0;
-                        if (framesSummed < neededInFrames) {
-                            double deficit = static_cast<double>(neededInFrames - framesSummed) / static_cast<double>(neededInFrames);
-                            targetRatio = 1.0 - std::clamp(deficit * 0.005, 0.0005, 0.005);
-                        } else {
+                        // PI drift controller driven from active summed frames (silent apps do not steer drift).
+                        double errFrames = 0.0;
+                        if (framesSummed > 0) {
                             size_t contribCount = 0;
-                            size_t sumRemaining = 0;
+                            size_t sumRemainingSamples = 0;
                             for (size_t c = 0; c < perAppCount_; ++c) {
                                 size_t rem = perAppRingBuffers_[c].available_read();
                                 if (rem > 0) {
-                                    sumRemaining += rem;
+                                    sumRemainingSamples += rem;
                                     ++contribCount;
                                 }
                             }
-                            size_t avgAvail = (contribCount > 0)
-                                ? (framesSummed * 2 + sumRemaining / contribCount)
-                                : (framesSummed * 2);
-                            if (avgAvail > targetOccupancySamples + toleranceSamples) {
-                                double delta = static_cast<double>(avgAvail - (targetOccupancySamples + toleranceSamples)) / static_cast<double>(targetOccupancySamples);
-                                targetRatio = 1.0 + std::clamp(delta * 0.005, 0.0005, 0.005);
-                            } else if (avgAvail < targetOccupancySamples - toleranceSamples) {
-                                double delta = static_cast<double>((targetOccupancySamples - toleranceSamples) - avgAvail) / static_cast<double>(targetOccupancySamples);
-                                targetRatio = 1.0 - std::clamp(delta * 0.005, 0.0005, 0.005);
+                            size_t avgAvailFrames = framesSummed + ((contribCount > 0) ? (sumRemainingSamples / (2 * contribCount)) : 0);
+                            if (avgAvailFrames > targetOccupancyFrames + toleranceFrames) {
+                                errFrames = static_cast<double>(avgAvailFrames - (targetOccupancyFrames + toleranceFrames));
+                            } else if (avgAvailFrames < targetOccupancyFrames - toleranceFrames) {
+                                errFrames = -static_cast<double>((targetOccupancyFrames - toleranceFrames) - avgAvailFrames);
                             }
                         }
 
-                        smoothedRatio = smoothedRatio * 0.95 + targetRatio * 0.05;
+                        const double normErr = errFrames / static_cast<double>(targetOccupancyFrames);
+                        const double pTerm = std::clamp(normErr * 0.002, -0.002, 0.002);
+                        integralTerm = std::clamp(integralTerm + normErr * 0.000002, -0.001, 0.001);
+                        const double targetRatio = std::clamp(1.0 + pTerm + integralTerm, 0.998, 1.002);
+
+                        smoothedRatio = smoothedRatio * 0.98 + targetRatio * 0.02;
                         currentDriftRatio_.store(smoothedRatio, std::memory_order_relaxed);
                         sysDriftResampler_.set_custom_ratio(smoothedRatio);
 
-                        if (std::abs(smoothedRatio - 1.0) < 1e-4 && neededInFrames == kChunkFrames) {
-                            std::memcpy(sysBlock.data(), rawSys.data(), kChunkSamples * sizeof(float));
-                        } else {
-                            sysDriftResampler_.process(rawSys.data(), neededInFrames, sysResampleOut);
-                            size_t toCopy = std::min(kChunkSamples, sysResampleOut.size());
-                            std::memcpy(sysBlock.data(), sysResampleOut.data(), toCopy * sizeof(float));
-                            if (toCopy < kChunkSamples) {
-                                std::fill(sysBlock.begin() + toCopy, sysBlock.end(), 0.0f);
-                            }
-                        }
+                        sysDriftResampler_.process_fixed_output(
+                            sysInputFifo, static_cast<uint32_t>(kChunkFrames), sysBlock.data());
 
                         if (sysGain != 1.0f) {
                             for (size_t i = 0; i < kChunkSamples; ++i) {
@@ -542,59 +566,50 @@ void AudioPipeline::mixer_thread_proc() {
                     } else {
                         size_t sysAvail = sysRingBuffer_.available_read();
 
-                        // Gross desynchronization safeguard (Section 2.e):
-                        // If buffer is > 80% full (> 104857 samples), drop frames to bring it back to target
+                        // Gross desynchronization safeguard (> 80% full = > 104857 samples)
                         if (sysAvail > 104857) {
-                            size_t excess = sysAvail - targetOccupancySamples;
-                            excess = (excess / 2) * 2; // Keep stereo aligned
-                            std::vector<float> dropBuf(excess);
-                            size_t dropped = sysRingBuffer_.read(dropBuf.data(), excess);
+                            size_t excess = ((sysAvail - targetOccupancySamples) / 2) * 2;
+                            if (dropScratch.size() < excess) dropScratch.resize(excess);
+                            size_t dropped = sysRingBuffer_.read(dropScratch.data(), excess);
                             driftDrops_.fetch_add(dropped / 2, std::memory_order_relaxed);
                             sysAvail = sysRingBuffer_.available_read();
                         }
 
-                        // Adaptive drift ratio calculation with hysteresis and smooth adjustment
-                        double targetRatio = 1.0;
-                        if (sysAvail > targetOccupancySamples + toleranceSamples) {
-                            // System audio accumulating: speed up consumption by increasing ratio slightly
-                            double delta = static_cast<double>(sysAvail - (targetOccupancySamples + toleranceSamples)) / static_cast<double>(targetOccupancySamples);
-                            targetRatio = 1.0 + std::clamp(delta * 0.005, 0.0005, 0.005); // max +0.5%
-                        } else if (sysAvail < targetOccupancySamples - toleranceSamples) {
-                            // System audio depleting: slow down consumption by decreasing ratio slightly
-                            double delta = static_cast<double>((targetOccupancySamples - toleranceSamples) - sysAvail) / static_cast<double>(targetOccupancySamples);
-                            targetRatio = 1.0 - std::clamp(delta * 0.005, 0.0005, 0.005); // max -0.5%
-                        } else {
-                            targetRatio = 1.0;
+                        // Adaptive PI drift ratio calculation (20 ms target, +/-10 ms deadband, +/-0.2% max)
+                        const size_t sysAvailFrames = (sysAvail + sysInputFifo.size()) / 2;
+                        double errFrames = 0.0;
+                        if (sysAvailFrames > targetOccupancyFrames + toleranceFrames) {
+                            errFrames = static_cast<double>(sysAvailFrames - (targetOccupancyFrames + toleranceFrames));
+                        } else if (sysAvailFrames < targetOccupancyFrames - toleranceFrames) {
+                            errFrames = -static_cast<double>((targetOccupancyFrames - toleranceFrames) - sysAvailFrames);
                         }
 
-                        // Low-pass filter smoothing on ratio to prevent abrupt pitch flutter
-                        smoothedRatio = smoothedRatio * 0.95 + targetRatio * 0.05;
+                        const double normErr = errFrames / static_cast<double>(targetOccupancyFrames);
+                        const double pTerm = std::clamp(normErr * 0.002, -0.002, 0.002);
+                        integralTerm = std::clamp(integralTerm + normErr * 0.000002, -0.001, 0.001);
+                        const double targetRatio = std::clamp(1.0 + pTerm + integralTerm, 0.998, 1.002);
+
+                        smoothedRatio = smoothedRatio * 0.98 + targetRatio * 0.02;
                         currentDriftRatio_.store(smoothedRatio, std::memory_order_relaxed);
                         sysDriftResampler_.set_custom_ratio(smoothedRatio);
 
-                        // Calculate how many input frames are needed to produce kChunkFrames
-                        uint32_t neededInFrames = static_cast<uint32_t>(std::round(kChunkFrames * smoothedRatio));
-                        size_t neededInSamples = static_cast<size_t>(neededInFrames) * 2;
+                        const uint32_t reqTotalFrames = sysDriftResampler_.required_input_frames(static_cast<uint32_t>(kChunkFrames));
+                        const size_t bufferedFrames = sysInputFifo.size() / 2;
+                        const size_t pullFrames = (reqTotalFrames > bufferedFrames) ? (reqTotalFrames - bufferedFrames) : 0;
 
-                        std::vector<float> rawSys(neededInSamples, 0.0f);
-                        size_t readSys = sysRingBuffer_.read(rawSys.data(), neededInSamples);
-
-                        if (readSys < neededInSamples) {
-                            // Underflow safeguard: zero-pad missing samples and record insert metric
-                            std::fill(rawSys.begin() + readSys, rawSys.end(), 0.0f);
-                            driftInserts_.fetch_add((neededInSamples - readSys) / 2, std::memory_order_relaxed);
-                        }
-
-                        if (std::abs(smoothedRatio - 1.0) < 1e-4 && neededInFrames == kChunkFrames) {
-                            std::memcpy(sysBlock.data(), rawSys.data(), kChunkSamples * sizeof(float));
-                        } else {
-                            sysDriftResampler_.process(rawSys.data(), neededInFrames, sysResampleOut);
-                            size_t toCopy = std::min(kChunkSamples, sysResampleOut.size());
-                            std::memcpy(sysBlock.data(), sysResampleOut.data(), toCopy * sizeof(float));
-                            if (toCopy < kChunkSamples) {
-                                std::fill(sysBlock.begin() + toCopy, sysBlock.end(), 0.0f);
+                        if (pullFrames > 0) {
+                            const size_t pullSamples = pullFrames * 2;
+                            if (rawSys.size() < pullSamples) rawSys.resize(pullSamples, 0.0f);
+                            size_t readSys = sysRingBuffer_.read(rawSys.data(), pullSamples);
+                            if (readSys < pullSamples) {
+                                std::fill(rawSys.begin() + readSys, rawSys.begin() + pullSamples, 0.0f);
+                                driftInserts_.fetch_add((pullSamples - readSys) / 2, std::memory_order_relaxed);
                             }
+                            sysInputFifo.insert(sysInputFifo.end(), rawSys.begin(), rawSys.begin() + pullSamples);
                         }
+
+                        sysDriftResampler_.process_fixed_output(
+                            sysInputFifo, static_cast<uint32_t>(kChunkFrames), sysBlock.data());
 
                         if (sysGain != 1.0f) {
                             for (size_t i = 0; i < kChunkSamples; ++i) {

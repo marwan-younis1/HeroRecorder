@@ -289,7 +289,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_CONTROLPARENT;
-    RECT initRc{ 0, 0, s(860), s(572) };
+    RECT initRc{ 0, 0, s(860), s(488) };
     adjust_rect_for_dpi(&initRc, style, TRUE, exStyle, dpi_);
 
     hWnd_ = CreateWindowExW(exStyle, kWindowClassName, L"HeroRecorder",
@@ -383,6 +383,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     ShowWindow(hWnd_, nCmdShow);
     UpdateWindow(hWnd_);
+    if (hBtnRecord_) SetFocus(hBtnRecord_);
 
     if (!settings_.migrationNotice.empty()) {
         std::wstring notice = std::move(settings_.migrationNotice);
@@ -1125,74 +1126,74 @@ void AppWindow::update_layout() {
         ShowWindow(hListCaptureApps_, showList ? SW_SHOW : SW_HIDE);
     }
 
-    const int dy = showList ? 136 : 0;
+    const int dy = showList ? 116 : 0;
     auto place = [this](HWND h, int x, int y, int w, int hgt) {
         if (h) SetWindowPos(h, nullptr, s(x), s(y), s(w), s(hgt), SWP_NOZORDER | SWP_NOACTIVATE);
     };
 
-    // Card 1: Audio Sources & Levels (x=20..840, y=84..282+dy)
-    place(hLblMode_,         36,  134, 68,  20);
-    place(hComboMode_,       110, 130, 714, 200);
+    // Card 1: Audio Sources & Levels (x=20..840, y=68..238+dy)
+    place(hLblMode_,         36,  108, 68,  20);
+    place(hComboMode_,       110, 104, 714, 200);
 
-    place(hLblMic_,          36,  170, 68,  20);
-    place(hComboMic_,        110, 166, 290, 200);
-    place(hLblMicVolStatic_, 416, 170, 58,  20);
-    place(hSliderMicVol_,    478, 166, 250, 26);
-    place(hLblMicVol_,       734, 170, 90,  20);
+    place(hLblMic_,          36,  140, 68,  20);
+    place(hComboMic_,        110, 136, 290, 200);
+    place(hLblMicVolStatic_, 416, 140, 58,  20);
+    place(hSliderMicVol_,    478, 136, 250, 26);
+    place(hLblMicVol_,       734, 140, 90,  20);
 
-    place(hLblSys_,          36,  206, 68,  20);
-    place(hComboSys_,        110, 202, 290, 200);
-    place(hLblSysVolStatic_, 416, 206, 58,  20);
-    place(hSliderSysVol_,    478, 202, 250, 26);
-    place(hLblSysVol_,       734, 206, 90,  20);
+    place(hLblSys_,          36,  172, 68,  20);
+    place(hComboSys_,        110, 168, 290, 200);
+    place(hLblSysVolStatic_, 416, 172, 58,  20);
+    place(hSliderSysVol_,    478, 168, 250, 26);
+    place(hLblSysVol_,       734, 172, 90,  20);
 
-    place(hLblCapture_,      36,  245, 68,  20);
-    place(hComboCapture_,    110, 241, 290, 160);
-    place(hBtnRefreshDev_,   674, 238, 150, 30);
+    place(hLblCapture_,      36,  205, 68,  20);
+    place(hComboCapture_,    110, 201, 290, 160);
+    place(hBtnRefreshDev_,   674, 198, 150, 30);
 
     if (hListCaptureApps_) {
-        place(hListCaptureApps_, 110, 278, 714, 124);
+        place(hListCaptureApps_, 110, 236, 714, 108);
         ListView_SetColumnWidth(hListCaptureApps_, 0, s(494));
         ListView_SetColumnWidth(hListCaptureApps_, 1, s(190));
     }
 
-    // Card 2: Voice Processing (x=20..840, y=296+dy..370+dy)
-    place(hLblDenoiseStatic_,         36,  334 + dy, 68,  20);
-    place(hChkDenoise_,               110, 332 + dy, 144, 24);
-    place(hLblDenoiseStrengthStatic_, 264, 334 + dy, 64,  20);
-    place(hSliderDenoise_,            332, 330 + dy, 396, 26);
-    place(hLblDenoise_,               734, 334 + dy, 90,  20);
+    // Card 2: Voice Processing (x=20..840, y=248+dy..312+dy)
+    place(hLblDenoiseStatic_,         36,  280 + dy, 68,  20);
+    place(hChkDenoise_,               110, 278 + dy, 144, 24);
+    place(hLblDenoiseStrengthStatic_, 264, 280 + dy, 64,  20);
+    place(hSliderDenoise_,            332, 276 + dy, 396, 26);
+    place(hLblDenoise_,               734, 280 + dy, 90,  20);
 
-    // Card 3: Session Status & Timer Well (x=20..840, y=384+dy..496+dy)
-    place(hLblTimer_,   36, 394 + dy, 788, 50);
-    place(hLblStatus_,  36, 446 + dy, 788, 22);
-    place(hLblVuLevel_, 36, 470 + dy, 788, 18);
+    // Card 3: Session Status & Timer Well (x=20..840, y=322+dy..420+dy)
+    place(hLblTimer_,   36, 328 + dy, 788, 44);
+    place(hLblStatus_,  36, 374 + dy, 788, 20);
+    place(hLblVuLevel_, 36, 396 + dy, 788, 16);
 
-    // Bottom Action Bar (y=512+dy, h=44)
+    // Bottom Action Bar (y=432+dy, h=42)
     const bool recActive = pipeline_.is_recording() || pipeline_.is_paused();
-    place(hBtnPreview_, 20,  512 + dy, 156, 44);
-    place(hBtnRecord_,  188, 512 + dy, recActive ? 488 : 652, 44);
-    place(hBtnPause_,   688, 512 + dy, 152, 44);
+    place(hBtnPreview_, 20,  432 + dy, 156, 42);
+    place(hBtnRecord_,  188, 432 + dy, recActive ? 488 : 652, 42);
+    place(hBtnPause_,   688, 432 + dy, 152, 42);
 
-    // Library Side Panel (x=856..1240, y=84..556+dy)
-    place(hLblLibraryHeader_, 872, 96,       352, 20);
-    place(hListRecordings_,   872, 124,      352, 212 + dy);
+    // Library Side Panel (x=856..1240, y=68..474+dy)
+    place(hLblLibraryHeader_, 872, 78,       352, 20);
+    place(hListRecordings_,   872, 102,      352, 178 + dy);
     if (isPlaybackUiVisible_) {
-        place(hBtnPlay_,      872,  348 + dy, 170, 36);
-        place(hBtnStopAudio_, 1054, 348 + dy, 170, 36);
+        place(hBtnPlay_,      872,  290 + dy, 170, 34);
+        place(hBtnStopAudio_, 1054, 290 + dy, 170, 34);
     } else {
-        place(hBtnPlay_,      872,  348 + dy, 352, 36);
-        place(hBtnStopAudio_, 1054, 348 + dy, 170, 36);
+        place(hBtnPlay_,      872,  290 + dy, 352, 34);
+        place(hBtnStopAudio_, 1054, 290 + dy, 170, 34);
     }
-    place(hLblSeek_,     872, 398 + dy, 44,  20);
-    place(hSliderSeek_,  920, 394 + dy, 304, 26);
-    place(hLblSeekTime_, 872, 422 + dy, 352, 18);
-    place(hLblVol_,      872, 452 + dy, 352, 20);
-    place(hSliderVol_,   872, 476 + dy, 352, 26);
+    place(hLblSeek_,     872, 336 + dy, 44,  20);
+    place(hSliderSeek_,  920, 332 + dy, 304, 26);
+    place(hLblSeekTime_, 872, 360 + dy, 352, 18);
+    place(hLblVol_,      872, 386 + dy, 352, 20);
+    place(hSliderVol_,   872, 410 + dy, 352, 26);
 
     // Size outer window accurately for current DPI + menu bar
     const int clientW = isLibraryOpen_ ? 1260 : 860;
-    const int clientH = 572 + dy;
+    const int clientH = 488 + dy;
     RECT targetRc{ 0, 0, s(clientW), s(clientH) };
     DWORD style = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_STYLE));
     DWORD exStyle = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_EXSTYLE));
@@ -3013,19 +3014,19 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         FillRect(memDC, &rc, hBrushBg_);
         SetBkMode(memDC, TRANSPARENT);
 
-        const int dy = isCaptureAppsExpanded_ ? 136 : 0;
+        const int dy = isCaptureAppsExpanded_ ? 116 : 0;
         const int mainLeft = s(20);
         const int mainRight = s(840);
         const int cardRadius = s(10);
 
         // 1. Title Header Bar (full width, clean dark surface + bottom divider)
-        RECT hdrRc{ 0, 0, cw, s(68) };
+        RECT hdrRc{ 0, 0, cw, s(58) };
         FillRect(memDC, &hdrRc, hBrushHeader_);
         {
             HPEN divPen = CreatePen(PS_SOLID, 1, kColorBorder);
             HGDIOBJ op = SelectObject(memDC, divPen);
-            MoveToEx(memDC, 0, s(68), nullptr);
-            LineTo(memDC, cw, s(68));
+            MoveToEx(memDC, 0, s(58), nullptr);
+            LineTo(memDC, cw, s(58));
             SelectObject(memDC, op);
             DeleteObject(divPen);
         }
@@ -3033,11 +3034,11 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // App name + subtitle
         HGDIOBJ oldFont = SelectObject(memDC, hFontHeader_);
         SetTextColor(memDC, RGB(248, 250, 252));
-        TextOutW(memDC, s(20), s(11), L"HeroRecorder", 12);
+        TextOutW(memDC, s(20), s(8), L"HeroRecorder", 12);
 
         SelectObject(memDC, hFontSubtitle_);
         SetTextColor(memDC, kColorMuted);
-        TextOutW(memDC, s(21), s(42), L"Accessible Audio Recorder", 25);
+        TextOutW(memDC, s(21), s(35), L"Accessible Audio Recorder", 25);
 
         // Status Pill Badge on right of header bar
         {
@@ -3078,7 +3079,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             int pillW = s(14) + dotSz + s(8) + txtSz.cx + s(14);
             int pillRight = mainRight;
             int pillLeft = std::max(s(260), pillRight - pillW);
-            int pillTop = s(20);
+            int pillTop = s(15);
             int pillBottom = pillTop + pillH;
 
             HBRUSH pBrush = CreateSolidBrush(pillFill);
@@ -3119,24 +3120,24 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         };
 
         // 2. Card 1: Audio Sources & Levels
-        draw_card(mainLeft, s(84), mainRight, s(282 + dy), hBrushCard_, hPenBorder_);
+        draw_card(mainLeft, s(68), mainRight, s(238 + dy), hBrushCard_, hPenBorder_);
         SelectObject(memDC, hFontSection_);
         SetTextColor(memDC, kColorMuted);
-        TextOutW(memDC, s(36), s(96), L"AUDIO SOURCES & LEVELS", 22);
+        TextOutW(memDC, s(36), s(77), L"AUDIO SOURCES & LEVELS", 22);
         {
             HPEN divPen = CreatePen(PS_SOLID, 1, kColorDivider);
             HGDIOBJ op = SelectObject(memDC, divPen);
-            MoveToEx(memDC, s(36), s(118), nullptr);
-            LineTo(memDC, s(824), s(118));
+            MoveToEx(memDC, s(36), s(96), nullptr);
+            LineTo(memDC, s(824), s(96));
             SelectObject(memDC, op);
             DeleteObject(divPen);
         }
 
         // 3. Card 2: Voice Processing
-        draw_card(mainLeft, s(296 + dy), mainRight, s(370 + dy), hBrushCard_, hPenBorder_);
+        draw_card(mainLeft, s(248 + dy), mainRight, s(312 + dy), hBrushCard_, hPenBorder_);
         SelectObject(memDC, hFontSection_);
         SetTextColor(memDC, kColorMuted);
-        TextOutW(memDC, s(36), s(306 + dy), L"VOICE PROCESSING", 16);
+        TextOutW(memDC, s(36), s(256 + dy), L"VOICE PROCESSING", 16);
 
         // 4. Card 3: Session Status & Timer Well (state-tinted border)
         {
@@ -3150,13 +3151,13 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 wellBorderCol = RGB(225, 29, 72);
             }
             HPEN wellPen = CreatePen(PS_SOLID, 1, wellBorderCol);
-            draw_card(mainLeft, s(384 + dy), mainRight, s(496 + dy), hBrushWell_, wellPen);
+            draw_card(mainLeft, s(322 + dy), mainRight, s(420 + dy), hBrushWell_, wellPen);
             DeleteObject(wellPen);
         }
 
         // 5. Library Side Panel Card (when open)
         if (isLibraryOpen_) {
-            draw_card(s(856), s(84), s(1240), s(556 + dy), hBrushCard_, hPenBorder_);
+            draw_card(s(856), s(68), s(1240), s(474 + dy), hBrushCard_, hPenBorder_);
         }
 
         SelectObject(memDC, oldFont);

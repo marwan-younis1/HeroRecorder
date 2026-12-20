@@ -50,6 +50,11 @@ public:
         writePos_ = 0;
     }
 
+    void clear() noexcept {
+        std::fill(ring_.begin(), ring_.end(), 0.0f);
+        writePos_ = 0;
+    }
+
     size_t delay_frames() const noexcept { return delayFrames_; }
     size_t buffer_samples() const noexcept { return ring_.size(); }
 

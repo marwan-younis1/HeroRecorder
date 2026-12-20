@@ -240,6 +240,84 @@ public:
         }
     }
 
+    // Returns the exact number of input frames required in a persistent FIFO so that
+    // process_fixed_output() can produce exactly outFrames with full 4-point Hermite
+    // lookahead (idx0 + 2) and zero edge clamping.
+    uint32_t required_input_frames(uint32_t outFrames) const noexcept {
+        if (outFrames == 0) return 0;
+        const double ratio = get_current_ratio();
+        if (ratio <= 0.0 || !std::isfinite(ratio)) return outFrames;
+        const double lastPos = phase_ + static_cast<double>(outFrames - 1) * ratio;
+        return static_cast<uint32_t>(std::floor(lastPos)) + 3;
+    }
+
+    // Produces EXACTLY outFrames interleaved frames into outSamples from a persistent
+    // caller-owned input FIFO (inFifo), advancing phase_ continuously and removing
+    // consumed frames from the front of inFifo. Zero heap allocations and zero
+    // boundary clicks/zero-fills.
+    void process_fixed_output(std::vector<float>& inFifo, uint32_t outFrames, float* outSamples) {
+        if (!outSamples || outFrames == 0 || channels_ == 0) {
+            return;
+        }
+        const double ratio = get_current_ratio();
+        if (ratio <= 0.0 || !std::isfinite(ratio)) {
+            std::fill_n(outSamples, static_cast<size_t>(outFrames) * channels_, 0.0f);
+            return;
+        }
+
+        const size_t inFrames = inFifo.size() / channels_;
+        if (inFrames == 0) {
+            std::fill_n(outSamples, static_cast<size_t>(outFrames) * channels_, 0.0f);
+            return;
+        }
+
+        const float* inData = inFifo.data();
+        double currentSrcPos = phase_;
+
+        for (uint32_t outIdx = 0; outIdx < outFrames; ++outIdx) {
+            const uint32_t idx0 = static_cast<uint32_t>(std::floor(currentSrcPos));
+            const float frac = static_cast<float>(currentSrcPos - idx0);
+            const size_t safeIdx0 = std::min<size_t>(idx0, inFrames - 1);
+            const size_t safeIdx1 = std::min<size_t>(safeIdx0 + 1, inFrames - 1);
+            const size_t safeIdx2 = std::min<size_t>(safeIdx0 + 2, inFrames - 1);
+
+            for (uint16_t ch = 0; ch < channels_; ++ch) {
+                const float s0 = (idx0 == 0) ? prevSample_[ch] : inData[(safeIdx0 - 1) * channels_ + ch];
+                const float s1 = inData[safeIdx0 * channels_ + ch];
+                const float s2 = inData[safeIdx1 * channels_ + ch];
+                const float s3 = inData[safeIdx2 * channels_ + ch];
+
+                const float c0 = s1;
+                const float c1 = 0.5f * (s2 - s0);
+                const float c2 = s0 - 2.5f * s1 + 2.0f * s2 - 0.5f * s3;
+                const float c3 = 0.5f * (s3 - s0) + 1.5f * (s1 - s2);
+                const float interpolated = ((c3 * frac + c2) * frac + c1) * frac + c0;
+
+                outSamples[static_cast<size_t>(outIdx) * channels_ + ch] = std::clamp(interpolated, -1.0f, 1.0f);
+            }
+
+            currentSrcPos += ratio;
+        }
+
+        const size_t consumedFrames = std::min<size_t>(static_cast<size_t>(std::floor(currentSrcPos)), inFrames);
+        if (consumedFrames > 0) {
+            for (uint16_t ch = 0; ch < channels_; ++ch) {
+                prevSample_[ch] = inData[(consumedFrames - 1) * channels_ + ch];
+            }
+            const size_t consumedSamples = consumedFrames * channels_;
+            const size_t remainingSamples = inFifo.size() - consumedSamples;
+            if (remainingSamples > 0) {
+                std::memmove(inFifo.data(), inFifo.data() + consumedSamples, remainingSamples * sizeof(float));
+            }
+            inFifo.resize(remainingSamples);
+        }
+
+        phase_ = currentSrcPos - static_cast<double>(consumedFrames);
+        if (phase_ < 0.0) {
+            phase_ = 0.0;
+        }
+    }
+
 private:
     uint32_t srcRate_;
     uint32_t dstRate_;
