@@ -57,6 +57,7 @@ constexpr COLORREF kColorRowAlt         = RGB(16, 26, 45);    // #101A2D Subtle 
 constexpr COLORREF kColorBorder         = RGB(38, 53, 79);    // #26354F Crisp card border
 constexpr COLORREF kColorDivider        = RGB(30, 41, 59);    // #1E293B Subtle internal divider
 constexpr COLORREF kColorText           = RGB(241, 245, 249); // #F1F5F9 Primary text
+constexpr COLORREF kColorSection        = RGB(203, 213, 225); // #CBD5E1 High-contrast section heading
 constexpr COLORREF kColorMuted          = RGB(148, 163, 184); // #94A3B8 Secondary label
 constexpr COLORREF kColorCyan           = RGB(56, 189, 248);  // #38BDF8 Ready / focus accent
 constexpr COLORREF kColorBtnBlue        = RGB(37, 99, 235);   // #2563EB Active preview / play blue
@@ -224,9 +225,9 @@ void AppWindow::create_fonts() {
     const int d = static_cast<int>(dpi_);
     replace_font(hFontMain_, CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
-    replace_font(hFontSection_, CreateFontW(-MulDiv(8, d, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    replace_font(hFontSection_, CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
-    replace_font(hFontLarge_, CreateFontW(-MulDiv(34, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+    replace_font(hFontLarge_, CreateFontW(-MulDiv(26, d, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas"));
     replace_font(hFontStatus_, CreateFontW(-MulDiv(10, d, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI"));
@@ -289,7 +290,7 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_CONTROLPARENT;
-    RECT initRc{ 0, 0, s(860), s(488) };
+    RECT initRc{ 0, 0, s(860), s(446) };
     adjust_rect_for_dpi(&initRc, style, TRUE, exStyle, dpi_);
 
     hWnd_ = CreateWindowExW(exStyle, kWindowClassName, L"HeroRecorder",
@@ -834,6 +835,8 @@ void AppWindow::create_controls() {
     hComboMic_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                                  0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_MIC, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hComboMic_, L"Microphone device");
+    SendMessageW(hComboMic_, CB_ADDSTRING, 0, (LPARAM)L"Loading devices...");
+    SendMessageW(hComboMic_, CB_SETCURSEL, 0, 0);
 
     hLblMicVolStatic_ = CreateWindowExW(0, L"STATIC", L"Mic &Vol:", WS_CHILD | WS_VISIBLE,
                                         0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
@@ -859,6 +862,8 @@ void AppWindow::create_controls() {
     hComboSys_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                                  0, 0, 10, 10, hWnd_, (HMENU)IDC_COMBO_SYS, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hComboSys_, L"System audio device");
+    SendMessageW(hComboSys_, CB_ADDSTRING, 0, (LPARAM)L"Loading devices...");
+    SendMessageW(hComboSys_, CB_SETCURSEL, 0, 0);
 
     hLblSysVolStatic_ = CreateWindowExW(0, L"STATIC", L"S&ys Vol:", WS_CHILD | WS_VISIBLE,
                                         0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
@@ -950,16 +955,16 @@ void AppWindow::create_controls() {
                                    0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     // -------------------------------------------------------------
-    // Card 3: Session Status & Timer Well
+    // Card 3: Compact Session Timer & Level Strip (Status lives in Header Pill)
     // -------------------------------------------------------------
-    hLblTimer_ = CreateWindowExW(0, L"STATIC", L"00:00:00", WS_CHILD | WS_VISIBLE | SS_CENTER,
+    hLblTimer_ = CreateWindowExW(0, L"STATIC", L"00:00:00", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                  0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
 
     hLblStatus_ = CreateWindowExW(0, L"EDIT", L"READY", WS_CHILD | WS_VISIBLE | ES_CENTER | ES_READONLY | WS_TABSTOP,
                                   0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hLblStatus_, L"Status");
 
-    hLblVuLevel_ = CreateWindowExW(0, L"STATIC", L"Level: Idle", WS_CHILD | WS_VISIBLE | SS_CENTER,
+    hLblVuLevel_ = CreateWindowExW(0, L"STATIC", L"Level: Idle", WS_CHILD | WS_VISIBLE | SS_RIGHT,
                                    0, 0, 10, 10, hWnd_, nullptr, hInstance_, nullptr);
     AccessibilityManager::instance().set_accessible_name(hLblVuLevel_, L"Level: Idle");
     AccessibilityManager::instance().set_live_region(hLblVuLevel_, settings_.announceLevelContinuously ? 1 : 0);
@@ -1048,23 +1053,39 @@ void AppWindow::refresh_devices() {
 
     SendMessageW(hComboMic_, CB_ADDSTRING, 0, (LPARAM)L"None (Disabled)");
     int selectMicIdx = 0;
+    int defaultMicIdx = micDevices_.empty() ? 0 : 1;
     for (size_t i = 0; i < micDevices_.size(); ++i) {
         std::wstring label = micDevices_[i].name + (micDevices_[i].isDefault ? L" (Default)" : L"");
         SendMessageW(hComboMic_, CB_ADDSTRING, 0, (LPARAM)label.c_str());
-        if (micDevices_[i].id == settings_.lastMicDevice || micDevices_[i].name == settings_.lastMicDevice) {
+        if (micDevices_[i].isDefault) {
+            defaultMicIdx = static_cast<int>(i + 1);
+        }
+        if (!settings_.lastMicDevice.empty() &&
+            (micDevices_[i].id == settings_.lastMicDevice || micDevices_[i].name == settings_.lastMicDevice)) {
             selectMicIdx = static_cast<int>(i + 1);
         }
+    }
+    if (selectMicIdx == 0 && !micDevices_.empty()) {
+        selectMicIdx = defaultMicIdx;
     }
     SendMessageW(hComboMic_, CB_SETCURSEL, selectMicIdx, 0);
 
     SendMessageW(hComboSys_, CB_ADDSTRING, 0, (LPARAM)L"None (Disabled)");
     int selectSysIdx = 0;
+    int defaultSysIdx = sysDevices_.empty() ? 0 : 1;
     for (size_t i = 0; i < sysDevices_.size(); ++i) {
         std::wstring label = sysDevices_[i].name + L" (Loopback)" + (sysDevices_[i].isDefault ? L" (Default)" : L"");
         SendMessageW(hComboSys_, CB_ADDSTRING, 0, (LPARAM)label.c_str());
-        if (sysDevices_[i].id == settings_.lastSysDevice || sysDevices_[i].name == settings_.lastSysDevice) {
+        if (sysDevices_[i].isDefault) {
+            defaultSysIdx = static_cast<int>(i + 1);
+        }
+        if (!settings_.lastSysDevice.empty() &&
+            (sysDevices_[i].id == settings_.lastSysDevice || sysDevices_[i].name == settings_.lastSysDevice)) {
             selectSysIdx = static_cast<int>(i + 1);
         }
+    }
+    if (selectSysIdx == 0 && !sysDevices_.empty()) {
+        selectSysIdx = defaultSysIdx;
     }
     SendMessageW(hComboSys_, CB_SETCURSEL, selectSysIdx, 0);
 }
@@ -1132,20 +1153,22 @@ void AppWindow::update_layout() {
     };
 
     // Card 1: Audio Sources & Levels (x=20..840, y=68..238+dy)
+    // Right column (Mic Vol, Sys Vol, Strength) aligned on one shared grid:
+    // label x=416 (w=64), slider x=486 (w=248), value x=740 (w=84, right edge=824).
     place(hLblMode_,         36,  108, 68,  20);
     place(hComboMode_,       110, 104, 714, 200);
 
     place(hLblMic_,          36,  140, 68,  20);
     place(hComboMic_,        110, 136, 290, 200);
-    place(hLblMicVolStatic_, 416, 140, 58,  20);
-    place(hSliderMicVol_,    478, 136, 250, 26);
-    place(hLblMicVol_,       734, 140, 90,  20);
+    place(hLblMicVolStatic_, 416, 140, 64,  20);
+    place(hSliderMicVol_,    486, 136, 248, 26);
+    place(hLblMicVol_,       740, 140, 84,  20);
 
     place(hLblSys_,          36,  172, 68,  20);
     place(hComboSys_,        110, 168, 290, 200);
-    place(hLblSysVolStatic_, 416, 172, 58,  20);
-    place(hSliderSysVol_,    478, 168, 250, 26);
-    place(hLblSysVol_,       734, 172, 90,  20);
+    place(hLblSysVolStatic_, 416, 172, 64,  20);
+    place(hSliderSysVol_,    486, 168, 248, 26);
+    place(hLblSysVol_,       740, 172, 84,  20);
 
     place(hLblCapture_,      36,  205, 68,  20);
     place(hComboCapture_,    110, 201, 290, 160);
@@ -1157,43 +1180,46 @@ void AppWindow::update_layout() {
         ListView_SetColumnWidth(hListCaptureApps_, 1, s(190));
     }
 
-    // Card 2: Voice Processing (x=20..840, y=248+dy..312+dy)
-    place(hLblDenoiseStatic_,         36,  280 + dy, 68,  20);
-    place(hChkDenoise_,               110, 278 + dy, 144, 24);
-    place(hLblDenoiseStrengthStatic_, 264, 280 + dy, 64,  20);
-    place(hSliderDenoise_,            332, 276 + dy, 396, 26);
-    place(hLblDenoise_,               734, 280 + dy, 90,  20);
+    // Card 2: Voice Processing (x=20..840, y=248+dy..314+dy)
+    // Shares the exact same right-column slider grid (label x=416, slider x=486, value x=740).
+    place(hLblDenoiseStatic_,         36,  282 + dy, 68,  20);
+    place(hChkDenoise_,               110, 280 + dy, 290, 24);
+    place(hLblDenoiseStrengthStatic_, 416, 282 + dy, 64,  20);
+    place(hSliderDenoise_,            486, 278 + dy, 248, 26);
+    place(hLblDenoise_,               740, 282 + dy, 84,  20);
 
-    // Card 3: Session Status & Timer Well (x=20..840, y=322+dy..420+dy)
-    place(hLblTimer_,   36, 328 + dy, 788, 44);
-    place(hLblStatus_,  36, 374 + dy, 788, 20);
-    place(hLblVuLevel_, 36, 396 + dy, 788, 16);
+    // Status lives ONCE inside the top-right header pill (x=650..840, y=15..43)
+    place(hLblStatus_,  676, 19, 154, 20);
 
-    // Bottom Action Bar (y=432+dy, h=42)
+    // Card 3: Compact Session Timer & Level Strip (x=20..840, y=324+dy..378+dy)
+    place(hLblTimer_,   36,  333 + dy, 240, 36);
+    place(hLblVuLevel_, 286, 342 + dy, 538, 20);
+
+    // Bottom Action Bar (y=390+dy, h=42)
     const bool recActive = pipeline_.is_recording() || pipeline_.is_paused();
-    place(hBtnPreview_, 20,  432 + dy, 156, 42);
-    place(hBtnRecord_,  188, 432 + dy, recActive ? 488 : 652, 42);
-    place(hBtnPause_,   688, 432 + dy, 152, 42);
+    place(hBtnPreview_, 20,  390 + dy, 156, 42);
+    place(hBtnRecord_,  188, 390 + dy, recActive ? 488 : 652, 42);
+    place(hBtnPause_,   688, 390 + dy, 152, 42);
 
-    // Library Side Panel (x=856..1240, y=68..474+dy)
+    // Library Side Panel (x=856..1240, y=68..432+dy)
     place(hLblLibraryHeader_, 872, 78,       352, 20);
-    place(hListRecordings_,   872, 102,      352, 178 + dy);
+    place(hListRecordings_,   872, 102,      352, 136 + dy);
     if (isPlaybackUiVisible_) {
-        place(hBtnPlay_,      872,  290 + dy, 170, 34);
-        place(hBtnStopAudio_, 1054, 290 + dy, 170, 34);
+        place(hBtnPlay_,      872,  248 + dy, 170, 34);
+        place(hBtnStopAudio_, 1054, 248 + dy, 170, 34);
     } else {
-        place(hBtnPlay_,      872,  290 + dy, 352, 34);
-        place(hBtnStopAudio_, 1054, 290 + dy, 170, 34);
+        place(hBtnPlay_,      872,  248 + dy, 352, 34);
+        place(hBtnStopAudio_, 1054, 248 + dy, 170, 34);
     }
-    place(hLblSeek_,     872, 336 + dy, 44,  20);
-    place(hSliderSeek_,  920, 332 + dy, 304, 26);
-    place(hLblSeekTime_, 872, 360 + dy, 352, 18);
-    place(hLblVol_,      872, 386 + dy, 352, 20);
-    place(hSliderVol_,   872, 410 + dy, 352, 26);
+    place(hLblSeek_,     872, 294 + dy, 44,  20);
+    place(hSliderSeek_,  920, 290 + dy, 304, 26);
+    place(hLblSeekTime_, 872, 318 + dy, 352, 18);
+    place(hLblVol_,      872, 344 + dy, 352, 20);
+    place(hSliderVol_,   872, 368 + dy, 352, 26);
 
     // Size outer window accurately for current DPI + menu bar
     const int clientW = isLibraryOpen_ ? 1260 : 860;
-    const int clientH = 488 + dy;
+    const int clientH = 446 + dy;
     RECT targetRc{ 0, 0, s(clientW), s(clientH) };
     DWORD style = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_STYLE));
     DWORD exStyle = static_cast<DWORD>(GetWindowLongW(hWnd_, GWL_EXSTYLE));
@@ -2779,7 +2805,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return (INT_PTR)hBrushWell_;
         }
         if (hwndStatic == hLblStatus_) {
-            SetBkColor(hdcStatic, kColorWell);
+            SetBkColor(hdcStatic, kColorHeader);
             COLORREF statusCol = kColorCyan;
             if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
                 statusCol = RGB(248, 113, 113);
@@ -2789,10 +2815,10 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             } else if (currentStatusText_ == L"ERROR") {
                 statusCol = RGB(251, 113, 133);
             } else if (currentStatusText_ == L"FINALIZING..." || currentStatusText_ == L"INITIALIZING...") {
-                statusCol = kColorMuted;
+                statusCol = kColorText;
             }
             SetTextColor(hdcStatic, statusCol);
-            return (INT_PTR)hBrushWell_;
+            return (INT_PTR)hBrushHeader_;
         }
         if (hwndStatic == hLblVuLevel_) {
             SetBkColor(hdcStatic, kColorWell);
@@ -3040,58 +3066,42 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetTextColor(memDC, kColorMuted);
         TextOutW(memDC, s(21), s(35), L"Accessible Audio Recorder", 25);
 
-        // Status Pill Badge on right of header bar
+        // Status Pill Badge frame + indicator dot on right of header bar
+        // (hLblStatus_ EDIT control sits inside this pill so READY appears only once)
         {
-            COLORREF pillFill = RGB(13, 43, 62);
             COLORREF pillBorder = kColorCyan;
             COLORREF pillDot = kColorCyan;
-            COLORREF pillText = RGB(224, 242, 254);
 
             if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
-                pillFill = RGB(59, 18, 25);
                 pillBorder = RGB(239, 68, 68);
                 pillDot = RGB(239, 68, 68);
-                pillText = RGB(254, 226, 226);
             } else if (currentStatusText_ == L"PAUSED" || currentStatusText_ == L"PREVIEWING" ||
                        currentStatusText_ == L"GET READY") {
-                pillFill = RGB(59, 40, 10);
                 pillBorder = RGB(245, 158, 11);
                 pillDot = RGB(245, 158, 11);
-                pillText = RGB(254, 243, 199);
             } else if (currentStatusText_ == L"ERROR") {
-                pillFill = RGB(69, 10, 10);
                 pillBorder = RGB(244, 63, 94);
                 pillDot = RGB(244, 63, 94);
-                pillText = RGB(255, 228, 230);
             } else if (currentStatusText_ == L"FINALIZING..." || currentStatusText_ == L"INITIALIZING...") {
-                pillFill = RGB(30, 41, 59);
                 pillBorder = RGB(100, 116, 139);
                 pillDot = kColorMuted;
-                pillText = kColorText;
             }
 
-            SelectObject(memDC, hFontStatus_);
-            SIZE txtSz{};
-            GetTextExtentPoint32W(memDC, currentStatusText_.c_str(),
-                                  static_cast<int>(currentStatusText_.length()), &txtSz);
-            int dotSz = s(8);
-            int pillH = s(28);
-            int pillW = s(14) + dotSz + s(8) + txtSz.cx + s(14);
+            int pillLeft = s(650);
             int pillRight = mainRight;
-            int pillLeft = std::max(s(260), pillRight - pillW);
             int pillTop = s(15);
+            int pillH = s(28);
             int pillBottom = pillTop + pillH;
 
-            HBRUSH pBrush = CreateSolidBrush(pillFill);
             HPEN pPen = CreatePen(PS_SOLID, 1, pillBorder);
-            HGDIOBJ ob = SelectObject(memDC, pBrush);
+            HGDIOBJ ob = SelectObject(memDC, hBrushHeader_);
             HGDIOBJ op = SelectObject(memDC, pPen);
             RoundRect(memDC, pillLeft, pillTop, pillRight, pillBottom, pillH, pillH);
             SelectObject(memDC, ob);
             SelectObject(memDC, op);
-            DeleteObject(pBrush);
             DeleteObject(pPen);
 
+            int dotSz = s(8);
             HBRUSH dBrush = CreateSolidBrush(pillDot);
             HPEN dPen = CreatePen(PS_SOLID, 1, pillDot);
             ob = SelectObject(memDC, dBrush);
@@ -3103,11 +3113,6 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SelectObject(memDC, op);
             DeleteObject(dBrush);
             DeleteObject(dPen);
-
-            RECT badgeTxtRc{ dotX + dotSz + s(8), pillTop, pillRight - s(10), pillBottom };
-            SetTextColor(memDC, pillText);
-            DrawTextW(memDC, currentStatusText_.c_str(), -1, &badgeTxtRc,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
         // Helper to draw a grouped card
@@ -3122,8 +3127,8 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // 2. Card 1: Audio Sources & Levels
         draw_card(mainLeft, s(68), mainRight, s(238 + dy), hBrushCard_, hPenBorder_);
         SelectObject(memDC, hFontSection_);
-        SetTextColor(memDC, kColorMuted);
-        TextOutW(memDC, s(36), s(77), L"AUDIO SOURCES & LEVELS", 22);
+        SetTextColor(memDC, kColorSection);
+        TextOutW(memDC, s(36), s(75), L"AUDIO SOURCES & LEVELS", 22);
         {
             HPEN divPen = CreatePen(PS_SOLID, 1, kColorDivider);
             HGDIOBJ op = SelectObject(memDC, divPen);
@@ -3134,12 +3139,12 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
 
         // 3. Card 2: Voice Processing
-        draw_card(mainLeft, s(248 + dy), mainRight, s(312 + dy), hBrushCard_, hPenBorder_);
+        draw_card(mainLeft, s(248 + dy), mainRight, s(314 + dy), hBrushCard_, hPenBorder_);
         SelectObject(memDC, hFontSection_);
-        SetTextColor(memDC, kColorMuted);
-        TextOutW(memDC, s(36), s(256 + dy), L"VOICE PROCESSING", 16);
+        SetTextColor(memDC, kColorSection);
+        TextOutW(memDC, s(36), s(255 + dy), L"VOICE PROCESSING", 16);
 
-        // 4. Card 3: Session Status & Timer Well (state-tinted border)
+        // 4. Card 3: Compact Session Timer & Level Strip (state-tinted border)
         {
             COLORREF wellBorderCol = kColorBorder;
             if (currentStatusText_.rfind(L"RECORDING", 0) == 0) {
@@ -3151,13 +3156,13 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 wellBorderCol = RGB(225, 29, 72);
             }
             HPEN wellPen = CreatePen(PS_SOLID, 1, wellBorderCol);
-            draw_card(mainLeft, s(322 + dy), mainRight, s(420 + dy), hBrushWell_, wellPen);
+            draw_card(mainLeft, s(324 + dy), mainRight, s(378 + dy), hBrushWell_, wellPen);
             DeleteObject(wellPen);
         }
 
         // 5. Library Side Panel Card (when open)
         if (isLibraryOpen_) {
-            draw_card(s(856), s(68), s(1240), s(474 + dy), hBrushCard_, hPenBorder_);
+            draw_card(s(856), s(68), s(1240), s(432 + dy), hBrushCard_, hPenBorder_);
         }
 
         SelectObject(memDC, oldFont);
