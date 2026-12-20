@@ -1,4 +1,27 @@
-# Changes (2026-12-19)
+# HeroRecorder changes
+
+## 3.0.0 - first public release
+
+The first version published here. What it does, in the order a user meets it:
+
+- Records the microphone, the system output, or both at once, and keeps the two
+  streams aligned with a QPC timeline and drift compensation.
+- Writes PCM WAV as it records, then converts to MP3 or AAC through Windows
+  Media Foundation. Separate mic and system tracks are optional.
+- Optional silence skipping and peak normalisation.
+- Microphone and system gain, microphone boost, and a soft limiter.
+- Neural denoise, with a built-in noise gate as the fallback.
+- A recordings library with seek, volume, playback rate, reveal in Explorer and
+  copy.
+- Device hotplug: the device lists follow plugging, unplugging and default
+  device changes.
+- Screen-reader work throughout: one speech path per message, accessible names
+  on owner-drawn controls, mnemonics on every control, sliders that announce
+  their value without repeating their name, and an F1 help dialog.
+
+The entries below are the engineering log for this version, newest first.
+
+## Engineering log
 
 - `native/src/ui/settings_dialog.cpp` (`show_key_capture_dialog`): Handled `WM_CLOSE` and `IDCANCEL` via subclassing, pumped messages with `IsDialogMessageW`, set `running = false` on close/Escape, and added support for `VK_OEM_MINUS`, `VK_OEM_PLUS`, and arrow keys (`VK_UP`, `VK_DOWN`, `VK_LEFT`, `VK_RIGHT`).
 - `native/src/engine/audio_device_manager.cpp` (`AudioDeviceManager::shutdown`): Moved `notificationClient_` and `enumerator_` to locals under `mutex_` and detached/unregistered outside the lock to eliminate the ABBA deadlock with `OnDefaultDeviceChanged`.
