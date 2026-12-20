@@ -63,6 +63,7 @@ private:
     void show_shortcuts_help_dialog();
     void on_timer_tick();
     void start_update_check(bool isManual);
+    void maybe_show_pending_auto_update_prompt();
     void show_update_prompt();
     void start_update_download(const UpdateAsset& asset, bool isInstaller);
     void show_download_finished_prompt(const UpdateDownloadResult& res, bool isInstaller);
@@ -164,6 +165,8 @@ private:
     bool pendingUpdateRequired_{false};
     UpdateManifest pendingUpdate_;
     bool autoUpdateChecked_{false};
+    bool pendingAutoUpdatePrompt_{false};
+    bool autoUpdatePromptShown_{false};
 
     std::vector<AudioDevice> micDevices_;
     std::vector<AudioDevice> sysDevices_;

@@ -37,6 +37,7 @@ constexpr UINT_PTR kTimerId = 1001;
 constexpr UINT_PTR kPreStartTimerId = 1002;
 constexpr UINT_PTR kPreResumeTimerId = 1003;
 constexpr UINT_PTR kPreviewTimerId = 1004;
+constexpr UINT_PTR kUpdatePromptTimerId = 1005;
 constexpr UINT WM_APP_RECORDING_FINISHED = WM_USER + 101;
 constexpr UINT WM_APP_PREVIEW_FINISHED = WM_USER + 102;
 constexpr UINT WM_APP_DEVICE_CHANGED = WM_USER + 103;
@@ -1069,6 +1070,7 @@ void AppWindow::shutdown_subsystems() {
         KillTimer(hWnd_, kPreStartTimerId);
         KillTimer(hWnd_, kPreResumeTimerId);
         KillTimer(hWnd_, kPreviewTimerId);
+        KillTimer(hWnd_, kUpdatePromptTimerId);
     }
     if (stopWorkerThread_.joinable()) {
         stopWorkerThread_.join();
@@ -2131,18 +2133,17 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             wasManual = lastUpdateWasManual_;
         }
         if (!wasManual) {
-            if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) {
-                return 0;
-            }
             if ((res.status == UpdateCheckStatus::UpdateAvailable ||
                  res.status == UpdateCheckStatus::UpdateRequired) && res.shouldAnnounce) {
                 pendingUpdate_ = res.manifest;
                 pendingUpdateRequired_ = (res.status == UpdateCheckStatus::UpdateRequired);
                 hasPendingUpdate_ = true;
-                // Announce once without stealing focus.
-                AccessibilityManager::instance().speak(res.announcement, hWnd_);
+                if (!autoUpdatePromptShown_) {
+                    pendingAutoUpdatePrompt_ = true;
+                    SetTimer(hWnd_, kUpdatePromptTimerId, 500, nullptr);
+                }
             }
-            // NoUpdate and SilentFailure are completely silent on automatic check.
+            // NoUpdate, skipped version, and SilentFailure are completely silent on automatic check.
         } else {
             if (res.status == UpdateCheckStatus::UpdateAvailable ||
                 res.status == UpdateCheckStatus::UpdateRequired) {
@@ -2292,6 +2293,8 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 KillTimer(hWnd, kPreviewTimerId);
                 pipeline_.stop_recording();
             }
+        } else if (wParam == kUpdatePromptTimerId) {
+            maybe_show_pending_auto_update_prompt();
         }
         return 0;
     }
@@ -2736,8 +2739,27 @@ void AppWindow::start_update_check(bool isManual) {
     }).detach();
 }
 
+void AppWindow::maybe_show_pending_auto_update_prompt() {
+    if (isShuttingDown_ || !pendingAutoUpdatePrompt_ || autoUpdatePromptShown_ || !hasPendingUpdate_) {
+        if (hWnd_) KillTimer(hWnd_, kUpdatePromptTimerId);
+        return;
+    }
+    if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_ ||
+        !IsWindowEnabled(hWnd_) || !IsWindowVisible(hWnd_)) {
+        // Busy (recording, preview, countdown, or another modal dialog open): keep waiting until idle.
+        return;
+    }
+    KillTimer(hWnd_, kUpdatePromptTimerId);
+    pendingAutoUpdatePrompt_ = false;
+    autoUpdatePromptShown_ = true;
+    show_update_prompt();
+}
+
 void AppWindow::show_update_prompt() {
     if (!hasPendingUpdate_ || pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) return;
+    pendingAutoUpdatePrompt_ = false;
+    autoUpdatePromptShown_ = true;
+    if (hWnd_) KillTimer(hWnd_, kUpdatePromptTimerId);
 
     constexpr int IDC_UPD_INSTALLER = 4101;
     constexpr int IDC_UPD_PORTABLE  = 4102;
@@ -2802,6 +2824,13 @@ void AppWindow::show_update_prompt() {
     if (IsWindowEnabled(hBtnInst)) SetFocus(hBtnInst);
     else if (IsWindowEnabled(hBtnPort)) SetFocus(hBtnPort);
     else SetFocus(hBtnLater);
+
+    std::wstring openSpeech = pendingUpdateRequired_
+        ? (L"Update required, version " + pendingUpdate_.version +
+           L". Download installer, Download portable, Skip this version, or Later.")
+        : (L"Update available, version " + pendingUpdate_.version +
+           L". Download installer, Download portable, Skip this version, or Later.");
+    AccessibilityManager::instance().speak(openSpeech, hDlg);
 
     MSG msg{};
     while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
