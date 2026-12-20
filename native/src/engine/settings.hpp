@@ -47,9 +47,10 @@ struct AppSettings {
     std::wstring lastSysDevice{L""};
     std::vector<std::wstring> captureApps{};
     // Milliseconds added to the microphone while per-app capture is active, so the
-    // mic-to-system offset matches full-system loopback (default 29 ms measured on
-    // this machine at 48 kHz; range 0 to 500 ms; 0 disables it).
-    int perAppMicDelayMs{29};
+    // mic-to-system offset matches full-system loopback (range 0 to 500 ms; 0 disables it).
+    // Measured at 48 kHz: 16 ms on the built-in Realtek microphone array and speakers,
+    // 29 ms on the Studio Pro WHG03P wireless headset. Must be remeasured per device.
+    int perAppMicDelayMs{16};
     int libraryVolume{70};
 
     // Legacy fields retained for backwards tolerance / ABI compatibility

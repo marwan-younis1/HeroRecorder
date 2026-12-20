@@ -10,7 +10,7 @@ The first version published here. What it does, in the order a user meets it:
   Media Foundation. Separate mic and system tracks are optional.
 - Optional silence skipping and peak normalisation.
 - Microphone and system gain, microphone boost, and a soft limiter.
-- Neural denoise, with a built-in noise gate as the fallback.
+- Neural denoise when an RNNoise plugin is available, with a built-in noise gate as the fallback. The plugin is not bundled in this repository, so a build from source uses the gate until one is provided.
 - A recordings library with seek, volume, playback rate, reveal in Explorer and
   copy.
 - Device hotplug: the device lists follow plugging, unplugging and default
