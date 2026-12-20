@@ -1740,10 +1740,10 @@ void test_per_app_delay_line() {
         }
     }
 
-    // 3. INI default (29) and clamping (0..500) for per_app_mic_delay_ms
+    // 3. INI default (10) and clamping (0..500) for per_app_mic_delay_ms
     {
         AppSettings def;
-        assert(def.perAppMicDelayMs == 16);
+        assert(def.perAppMicDelayMs == 10);
 
         std::error_code ec;
         fs::path ini = fs::temp_directory_path() / L"test_herorecorder_mic_delay.ini";
