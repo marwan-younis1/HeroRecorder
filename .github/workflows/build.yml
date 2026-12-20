@@ -48,8 +48,13 @@ jobs:
             if (Test-Path $f) { Copy-Item $f $stage }
           }
           if (Test-Path "third_party/rnnoise/LICENSE") { Copy-Item "third_party/rnnoise/LICENSE" "$stage/RNNOISE_LICENSE.txt" }
-          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\s*\(.*VERSION\s+([0-9.]+)' -AllMatches).Matches[0].Groups[1].Value
-          if (-not $version) { $version = "0.0.0" }
+          $version = "0.0.0"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF -replace "^refs/tags/v", ""
+          } else {
+            $m = Select-String -Path CMakeLists.txt -Pattern 'project\s*\([^)]*VERSION\s+([0-9]+(\.[0-9]+)*)' -AllMatches
+            if ($m -and $m.Matches.Count -gt 0) { $version = $m.Matches[0].Groups[1].Value }
+          }
           Compress-Archive -Path $stage -DestinationPath "HeroRecorder_Portable_v$version.zip" -Force
           "HERO_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
 
