@@ -90,7 +90,9 @@ jobs:
         shell: pwsh
         run: |
           $lines = @()
-          foreach ($f in Get-ChildItem dist -Include *.exe,*.zip -File) {
+          $files = Get-ChildItem dist -File | Where-Object { $_.Extension -eq ".exe" -or $_.Extension -eq ".zip" }
+          if (-not $files) { throw "No installer or portable package was produced" }
+          foreach ($f in $files) {
             $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
             $lines += "$h  $($f.Name)  $($f.Length)"
             Write-Host "DIGEST $($f.Name) sha256=$h size=$($f.Length)"
