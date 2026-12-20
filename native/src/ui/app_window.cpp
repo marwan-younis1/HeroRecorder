@@ -41,6 +41,9 @@ constexpr UINT WM_APP_RECORDING_FINISHED = WM_USER + 101;
 constexpr UINT WM_APP_PREVIEW_FINISHED = WM_USER + 102;
 constexpr UINT WM_APP_DEVICE_CHANGED = WM_USER + 103;
 constexpr UINT WM_APP_PIPELINE_STATE = WM_USER + 104;
+constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_USER + 105;
+constexpr UINT WM_APP_UPDATE_DOWNLOAD_PROGRESS = WM_USER + 106;
+constexpr UINT WM_APP_UPDATE_DOWNLOAD_DONE = WM_USER + 107;
 
 // Dark Modern Color Palette
 constexpr COLORREF kColorBg = RGB(11, 18, 30);            // #0B121E Deep background
@@ -84,6 +87,7 @@ constexpr int IDC_MENU_EXIT       = 2203;
 constexpr int IDC_MENU_ABOUT      = 2204;
 constexpr int IDC_MENU_HELP_KEYS  = 2205;
 constexpr int IDC_MENU_CAPTURE_APPS = 2206;
+constexpr int IDC_MENU_CHECK_UPDATES = 2207;
 
 // Hotkey parser helper
 bool parse_hotkey_string(const std::wstring& str, UINT& outModifiers, UINT& outVk) {
@@ -239,6 +243,8 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
 
     HMENU hHelpMenu = CreatePopupMenu();
     AppendMenuW(hHelpMenu, MF_STRING, IDC_MENU_HELP_KEYS, L"&Keyboard Shortcuts...\tF1");
+    AppendMenuW(hHelpMenu, MF_STRING, IDC_MENU_CHECK_UPDATES, L"Check for &Updates");
+    AppendMenuW(hHelpMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hHelpMenu, MF_STRING, IDC_MENU_ABOUT, L"&About HeroRecorder...");
     AppendMenuW(hMenuBar_, MF_POPUP, (UINT_PTR)hHelpMenu, L"&Help");
 
@@ -297,6 +303,9 @@ bool AppWindow::create(HINSTANCE hInstance, int nCmdShow) {
     } else {
         set_status(L"READY", L"HeroRecorder ready");
     }
+
+    // Start one-time background update check after window and live region exist.
+    start_update_check(false);
     return true;
 }
 
@@ -320,6 +329,11 @@ int AppWindow::run() {
                 continue;
             } else if (ctrlPressed && shiftPressed && !altPressed && (msg.wParam == 'A' || msg.wParam == 'a')) {
                 on_settings_clicked(SettingsDialog::kTabCaptureApps);
+                continue;
+            } else if (ctrlPressed && shiftPressed && !altPressed && (msg.wParam == 'U' || msg.wParam == 'u')) {
+                if (pipeline_.state() == EngineState::Idle && !isPreviewing_ && !isCountingDown_ && hasPendingUpdate_) {
+                    show_update_prompt();
+                }
                 continue;
             }
 
@@ -1045,6 +1059,9 @@ void AppWindow::unregister_hotkeys() {
 void AppWindow::shutdown_subsystems() {
     if (isShuttingDown_) return;
     isShuttingDown_ = true;
+    if (aliveFlag_) {
+        aliveFlag_->store(false, std::memory_order_release);
+    }
     isCountingDown_ = false;
     isPreviewing_ = false;
     if (hWnd_) {
@@ -1916,6 +1933,9 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case IDC_MENU_HELP_KEYS:
             show_shortcuts_help_dialog();
             return 0;
+        case IDC_MENU_CHECK_UPDATES:
+            start_update_check(true);
+            return 0;
         case IDC_MENU_ABOUT: {
             HWND hPrevFocus = GetFocus();
             MessageBoxW(hWnd_,
@@ -2098,6 +2118,76 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_APP_DEVICE_CHANGED: {
         refresh_devices();
+        return 0;
+    }
+
+    case WM_APP_UPDATE_CHECK_DONE: {
+        if (isShuttingDown_) return 0;
+        UpdateCheckResult res;
+        bool wasManual = false;
+        {
+            std::lock_guard<std::mutex> lock(updateResultMutex_);
+            res = lastUpdateResult_;
+            wasManual = lastUpdateWasManual_;
+        }
+        if (!wasManual) {
+            if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) {
+                return 0;
+            }
+            if ((res.status == UpdateCheckStatus::UpdateAvailable ||
+                 res.status == UpdateCheckStatus::UpdateRequired) && res.shouldAnnounce) {
+                pendingUpdate_ = res.manifest;
+                pendingUpdateRequired_ = (res.status == UpdateCheckStatus::UpdateRequired);
+                hasPendingUpdate_ = true;
+                // Announce once without stealing focus.
+                AccessibilityManager::instance().speak(res.announcement, hWnd_);
+            }
+            // NoUpdate and SilentFailure are completely silent on automatic check.
+        } else {
+            if (res.status == UpdateCheckStatus::UpdateAvailable ||
+                res.status == UpdateCheckStatus::UpdateRequired) {
+                pendingUpdate_ = res.manifest;
+                pendingUpdateRequired_ = (res.status == UpdateCheckStatus::UpdateRequired);
+                hasPendingUpdate_ = true;
+                show_update_prompt();
+            } else if (res.status == UpdateCheckStatus::NoUpdate) {
+                std::wstring msgText = L"HeroRecorder is up to date (version " +
+                                       std::wstring(kAppCurrentVersion) + L").";
+                AccessibilityManager::instance().speak(msgText, hWnd_);
+                MessageBoxW(hWnd_, msgText.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
+            } else {
+                std::wstring msgText = L"Unable to check for updates right now.";
+                AccessibilityManager::instance().speak(msgText, hWnd_);
+                MessageBoxW(hWnd_, msgText.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
+            }
+        }
+        return 0;
+    }
+
+    case WM_APP_UPDATE_DOWNLOAD_PROGRESS: {
+        if (!isShuttingDown_) {
+            int pct = static_cast<int>(wParam);
+            AccessibilityManager::instance().speak(
+                L"Download " + std::to_wstring(pct) + L" percent", hWnd_);
+        }
+        return 0;
+    }
+
+    case WM_APP_UPDATE_DOWNLOAD_DONE: {
+        if (isShuttingDown_) return 0;
+        UpdateDownloadResult dlRes;
+        bool wasInstaller = false;
+        {
+            std::lock_guard<std::mutex> lock(updateResultMutex_);
+            dlRes = lastDownloadResult_;
+            wasInstaller = lastDownloadWasInstaller_;
+        }
+        AccessibilityManager::instance().speak(dlRes.message, hWnd_);
+        if (dlRes.ok) {
+            show_download_finished_prompt(dlRes, wasInstaller);
+        } else {
+            MessageBoxW(hWnd_, dlRes.message.c_str(), L"Update Download", MB_OK | MB_ICONWARNING);
+        }
         return 0;
     }
 
@@ -2555,6 +2645,306 @@ void AppWindow::show_shortcuts_help_dialog() {
         SetFocus(hPrevFocus);
     } else {
         SetFocus(hBtnRecord_);
+    }
+}
+
+namespace {
+
+struct ModalChoiceState {
+    bool running{true};
+    int choice{IDCANCEL};
+};
+
+LRESULT CALLBACK ModalChoiceSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                         UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* st = reinterpret_cast<ModalChoiceState*>(dwRefData);
+    if (st) {
+        if (uMsg == WM_CLOSE) {
+            st->choice = IDCANCEL;
+            st->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+        if (uMsg == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
+            st->choice = LOWORD(wParam);
+            st->running = false;
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+            return 0;
+        }
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, ModalChoiceSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+std::wstring get_user_downloads_folder(const std::wstring& fallbackDir) {
+    PWSTR knownPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &knownPath)) && knownPath) {
+        std::wstring result(knownPath);
+        CoTaskMemFree(knownPath);
+        if (!result.empty()) return result;
+    }
+    return fallbackDir;
+}
+
+} // namespace
+
+void AppWindow::start_update_check(bool isManual) {
+    if (isShuttingDown_) return;
+    if (!isManual) {
+        if (autoUpdateChecked_) return;
+        autoUpdateChecked_ = true;
+    }
+    if (pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) {
+        if (isManual) {
+            AccessibilityManager::instance().speak(
+                L"Stop the current recording before checking for updates.", hWnd_);
+        }
+        return;
+    }
+    bool expected = false;
+    if (!updateCheckRunning_.compare_exchange_strong(expected, true)) {
+        if (isManual) {
+            AccessibilityManager::instance().speak(L"Update check already in progress.", hWnd_);
+        }
+        return;
+    }
+
+    if (isManual) {
+        AccessibilityManager::instance().speak(L"Checking for updates.", hWnd_);
+    }
+
+    std::wstring url = settings_.updateManifestUrl;
+    std::wstring skipped = settings_.updateSkippedVersion;
+    auto alive = aliveFlag_;
+    HWND hwnd = hWnd_;
+
+    std::thread([this, url, skipped, isManual, alive, hwnd]() {
+        UpdateCheckResult res = check_for_updates(url, kAppCurrentVersion, skipped, isManual);
+        if (alive->load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lock(updateResultMutex_);
+                lastUpdateResult_ = std::move(res);
+                lastUpdateWasManual_ = isManual;
+            }
+            updateCheckRunning_.store(false, std::memory_order_release);
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
+            }
+        }
+    }).detach();
+}
+
+void AppWindow::show_update_prompt() {
+    if (!hasPendingUpdate_ || pipeline_.state() != EngineState::Idle || isPreviewing_ || isCountingDown_) return;
+
+    constexpr int IDC_UPD_INSTALLER = 4101;
+    constexpr int IDC_UPD_PORTABLE  = 4102;
+    constexpr int IDC_UPD_SKIP      = 4103;
+
+    HWND hPrevFocus = GetFocus();
+    ModalChoiceState state;
+
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"HeroRecorder Update",
+                                WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 520, 220,
+                                hWnd_, nullptr, hInstance_, nullptr);
+    if (!hDlg) return;
+
+    SetWindowSubclass(hDlg, ModalChoiceSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
+
+    std::wstring bodyText;
+    if (pendingUpdateRequired_) {
+        bodyText = L"HeroRecorder version " + pendingUpdate_.version +
+                   L" is required because your current version (" + std::wstring(kAppCurrentVersion) +
+                   L") is below the minimum supported version.";
+    } else {
+        bodyText = L"HeroRecorder version " + pendingUpdate_.version +
+                   L" is available. You are running version " + std::wstring(kAppCurrentVersion) + L".";
+    }
+    if (!pendingUpdate_.notesUrl.empty()) {
+        bodyText += L"\r\nRelease notes: " + pendingUpdate_.notesUrl;
+    }
+
+    HWND hLbl = CreateWindowExW(0, L"STATIC", bodyText.c_str(),
+                                WS_CHILD | WS_VISIBLE,
+                                20, 18, 470, 96, hDlg, nullptr, hInstance_, nullptr);
+    SendMessageW(hLbl, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+
+    HWND hBtnInst = CreateWindowExW(0, L"BUTTON", L"Download &installer",
+                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                    20, 130, 145, 34, hDlg, (HMENU)IDC_UPD_INSTALLER, hInstance_, nullptr);
+    HWND hBtnPort = CreateWindowExW(0, L"BUTTON", L"Download &portable",
+                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                    173, 130, 145, 34, hDlg, (HMENU)IDC_UPD_PORTABLE, hInstance_, nullptr);
+    HWND hBtnSkip = CreateWindowExW(0, L"BUTTON", L"&Skip this version",
+                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                    326, 130, 125, 34, hDlg, (HMENU)IDC_UPD_SKIP, hInstance_, nullptr);
+    HWND hBtnLater = CreateWindowExW(0, L"BUTTON", L"&Later",
+                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                     457, 130, 48, 34, hDlg, (HMENU)IDCANCEL, hInstance_, nullptr);
+
+    SendMessageW(hBtnInst, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    SendMessageW(hBtnPort, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    SendMessageW(hBtnSkip, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    SendMessageW(hBtnLater, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+
+    AccessibilityManager::instance().set_accessible_name(hBtnInst, L"Download installer");
+    AccessibilityManager::instance().set_accessible_name(hBtnPort, L"Download portable");
+    AccessibilityManager::instance().set_accessible_name(hBtnSkip, L"Skip this version");
+    AccessibilityManager::instance().set_accessible_name(hBtnLater, L"Later");
+
+    if (pendingUpdate_.installer.url.empty()) EnableWindow(hBtnInst, FALSE);
+    if (pendingUpdate_.portable.url.empty()) EnableWindow(hBtnPort, FALSE);
+
+    EnableWindow(hWnd_, FALSE);
+    if (IsWindowEnabled(hBtnInst)) SetFocus(hBtnInst);
+    else if (IsWindowEnabled(hBtnPort)) SetFocus(hBtnPort);
+    else SetFocus(hBtnLater);
+
+    MSG msg{};
+    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            state.choice = IDCANCEL;
+            state.running = false;
+            break;
+        }
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(hWnd_, TRUE);
+    DestroyWindow(hDlg);
+    if (hPrevFocus && IsWindow(hPrevFocus) && IsWindowVisible(hPrevFocus) && IsWindowEnabled(hPrevFocus)) {
+        SetFocus(hPrevFocus);
+    } else {
+        SetFocus(hBtnRecord_);
+    }
+
+    if (state.choice == IDC_UPD_INSTALLER) {
+        start_update_download(pendingUpdate_.installer, true);
+    } else if (state.choice == IDC_UPD_PORTABLE) {
+        start_update_download(pendingUpdate_.portable, false);
+    } else if (state.choice == IDC_UPD_SKIP) {
+        settings_.updateSkippedVersion = pendingUpdate_.version;
+        settings_.save();
+        hasPendingUpdate_ = false;
+        AccessibilityManager::instance().speak(
+            L"Skipped version " + pendingUpdate_.version + L".", hWnd_);
+    }
+}
+
+void AppWindow::start_update_download(const UpdateAsset& asset, bool isInstaller) {
+    if (isShuttingDown_) return;
+    bool expected = false;
+    if (!updateDownloadRunning_.compare_exchange_strong(expected, true)) {
+        AccessibilityManager::instance().speak(L"A download is already in progress.", hWnd_);
+        return;
+    }
+
+    std::wstring destFolder = get_user_downloads_folder(settings_.savePath);
+    AccessibilityManager::instance().speak(L"Starting download.", hWnd_);
+
+    auto alive = aliveFlag_;
+    HWND hwnd = hWnd_;
+
+    std::thread([this, asset, isInstaller, destFolder, alive, hwnd]() {
+        UpdateDownloadResult dlRes = download_update_asset(
+            asset, destFolder,
+            [alive, hwnd](int pct) {
+                if (alive->load(std::memory_order_acquire) && hwnd && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOAD_PROGRESS, static_cast<WPARAM>(pct), 0);
+                }
+            });
+
+        if (alive->load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lock(updateResultMutex_);
+                lastDownloadResult_ = std::move(dlRes);
+                lastDownloadWasInstaller_ = isInstaller;
+            }
+            updateDownloadRunning_.store(false, std::memory_order_release);
+            if (hwnd && IsWindow(hwnd)) {
+                PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOAD_DONE, 0, 0);
+            }
+        }
+    }).detach();
+}
+
+void AppWindow::show_download_finished_prompt(const UpdateDownloadResult& res, bool isInstaller) {
+    constexpr int IDC_DL_OPEN_FOLDER = 4201;
+    constexpr int IDC_DL_RUN_INST    = 4202;
+
+    HWND hPrevFocus = GetFocus();
+    ModalChoiceState state;
+
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"Update Downloaded",
+                                WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 520, 210,
+                                hWnd_, nullptr, hInstance_, nullptr);
+    if (!hDlg) return;
+
+    SetWindowSubclass(hDlg, ModalChoiceSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
+
+    std::wstring bodyText = res.message + L"\r\nSaved to: " + res.savedPath;
+    HWND hLbl = CreateWindowExW(0, L"STATIC", bodyText.c_str(),
+                                WS_CHILD | WS_VISIBLE,
+                                20, 18, 470, 88, hDlg, nullptr, hInstance_, nullptr);
+    SendMessageW(hLbl, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+
+    HWND hBtnFolder = CreateWindowExW(0, L"BUTTON", L"&Open folder",
+                                      WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                      20, 120, 140, 34, hDlg, (HMENU)IDC_DL_OPEN_FOLDER, hInstance_, nullptr);
+    SendMessageW(hBtnFolder, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    AccessibilityManager::instance().set_accessible_name(hBtnFolder, L"Open folder");
+
+    HWND hBtnRun = nullptr;
+    if (isInstaller) {
+        hBtnRun = CreateWindowExW(0, L"BUTTON", L"&Run installer",
+                                  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                  172, 120, 140, 34, hDlg, (HMENU)IDC_DL_RUN_INST, hInstance_, nullptr);
+        SendMessageW(hBtnRun, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+        AccessibilityManager::instance().set_accessible_name(hBtnRun, L"Run installer");
+    }
+
+    HWND hBtnClose = CreateWindowExW(0, L"BUTTON", L"&Close",
+                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                                     390, 120, 100, 34, hDlg, (HMENU)IDCANCEL, hInstance_, nullptr);
+    SendMessageW(hBtnClose, WM_SETFONT, (WPARAM)hFontMain_, TRUE);
+    AccessibilityManager::instance().set_accessible_name(hBtnClose, L"Close");
+
+    EnableWindow(hWnd_, FALSE);
+    SetFocus(hBtnFolder);
+
+    MSG msg{};
+    while (state.running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            state.choice = IDCANCEL;
+            state.running = false;
+            break;
+        }
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(hWnd_, TRUE);
+    DestroyWindow(hDlg);
+    if (hPrevFocus && IsWindow(hPrevFocus) && IsWindowVisible(hPrevFocus) && IsWindowEnabled(hPrevFocus)) {
+        SetFocus(hPrevFocus);
+    } else {
+        SetFocus(hBtnRecord_);
+    }
+
+    if (state.choice == IDC_DL_OPEN_FOLDER && !res.savedPath.empty()) {
+        std::wstring arg = L"/select,\"" + res.savedPath + L"\"";
+        ShellExecuteW(hWnd_, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (state.choice == IDC_DL_RUN_INST && isInstaller && !res.savedPath.empty()) {
+        ShellExecuteW(hWnd_, L"open", res.savedPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 

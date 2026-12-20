@@ -14,6 +14,7 @@
 #include "../engine/audio_pipeline.hpp"
 #include "../engine/media_player.hpp"
 #include "../engine/sound_manager.hpp"
+#include "../engine/update_checker.hpp"
 
 namespace herorecorder {
 
@@ -61,6 +62,10 @@ private:
     void on_adjust_mic_volume(int delta);
     void show_shortcuts_help_dialog();
     void on_timer_tick();
+    void start_update_check(bool isManual);
+    void show_update_prompt();
+    void start_update_download(const UpdateAsset& asset, bool isInstaller);
+    void show_download_finished_prompt(const UpdateDownloadResult& res, bool isInstaller);
 
     // Countdown & Recording
     void start_countdown_or_record();
@@ -145,6 +150,20 @@ private:
 
     std::thread stopWorkerThread_;
     std::shared_ptr<StopWorkerCompletion> stopWorkerCompletion_;
+
+    // Updater background state (aliveFlag_ guards detached workers on shutdown)
+    std::shared_ptr<std::atomic<bool>> aliveFlag_{std::make_shared<std::atomic<bool>>(true)};
+    std::atomic<bool> updateCheckRunning_{false};
+    std::atomic<bool> updateDownloadRunning_{false};
+    std::mutex updateResultMutex_;
+    UpdateCheckResult lastUpdateResult_;
+    bool lastUpdateWasManual_{false};
+    UpdateDownloadResult lastDownloadResult_;
+    bool lastDownloadWasInstaller_{false};
+    bool hasPendingUpdate_{false};
+    bool pendingUpdateRequired_{false};
+    UpdateManifest pendingUpdate_;
+    bool autoUpdateChecked_{false};
 
     std::vector<AudioDevice> micDevices_;
     std::vector<AudioDevice> sysDevices_;

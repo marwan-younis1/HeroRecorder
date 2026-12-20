@@ -36,6 +36,7 @@ set(ENGINE_SOURCES
     native/src/engine/audio_pipeline.cpp
     native/src/engine/capture_selection.cpp
     native/src/engine/settings.cpp
+    native/src/engine/update_checker.cpp
 )
 
 # Native GUI Executable
@@ -49,7 +50,7 @@ add_executable(HeroRecorder WIN32
 
 target_compile_definitions(HeroRecorder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(HeroRecorder PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(HeroRecorder PRIVATE rnnoise ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi windowsapp)
+target_link_libraries(HeroRecorder PRIVATE rnnoise winhttp bcrypt ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi windowsapp)
 
 # Test Harness Executable
 add_executable(HeroRecorderTest
@@ -60,4 +61,4 @@ add_executable(HeroRecorderTest
 
 target_compile_definitions(HeroRecorderTest PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(HeroRecorderTest PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(HeroRecorderTest PRIVATE rnnoise ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi)
+target_link_libraries(HeroRecorderTest PRIVATE rnnoise winhttp bcrypt ole32 oleaut32 oleacc avrt uuid comctl32 dwmapi shlwapi winmm shell32 mf mfplat mfreadwrite mfuuid propsys strmiids mmdevapi)

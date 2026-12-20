@@ -18,6 +18,7 @@
 #include "engine/settings.hpp"
 #include "engine/rnnoise_engine.hpp"
 #include "engine/sound_manager.hpp"
+#include "engine/update_checker.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 
@@ -1833,6 +1834,168 @@ void test_rnnoise_dry_wet_stereo_and_fallback() {
     std::cout << "PASSED\n";
 }
 
+void test_updater_engine_and_persistence() {
+    std::cout << "[TEST] Updater SemVer, Manifest Parse, Skip Persistence, SHA-256 & Silent Failures... ";
+
+    // 1. Version comparison table: 3.0.9 vs 3.0.10, equal, lower, malformed
+    {
+        bool ok = false;
+        assert(compare_version_strings(L"3.0.9", L"3.0.10", &ok) < 0 && ok);
+        assert(compare_version_strings(L"3.0.10", L"3.0.9", &ok) > 0 && ok);
+        assert(compare_version_strings(L"3.0.0", L"3.0.0", &ok) == 0 && ok);
+        assert(compare_version_strings(L"3.0.1", L"3.0.0", &ok) > 0 && ok);
+        assert(compare_version_strings(L"2.9.99", L"3.0.0", &ok) < 0 && ok);
+        assert(compare_version_strings(L"3.1.0", L"3.0.99", &ok) > 0 && ok);
+
+        SemVer bad;
+        assert(!parse_semver(L"", bad));
+        assert(!parse_semver(L"3.0", bad));
+        assert(!parse_semver(L"3.0.0.1", bad));
+        assert(!parse_semver(L"3.a.0", bad));
+        assert(!parse_semver(L"-1.0.0", bad));
+        assert(!parse_semver(L"v3.0.0", bad));
+        assert(compare_version_strings(L"3.0.0", L"bad", &ok) == 0 && !ok);
+    }
+
+    // 2. Manifest parse with real shape, empty sha256, and missing assets block
+    const std::string realManifestJson = R"({
+      "schema": 1,
+      "version": "3.0.10",
+      "channel": "stable",
+      "released": "2026-12-20",
+      "minimum_supported": "3.0.0",
+      "notes_url": "https://github.com/marwan-younis1/HeroRecorder/releases/tag/v3.0.10",
+      "assets": {
+        "installer": {
+          "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.10/HeroRecorder_Setup_v3.0.10.exe",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "size": 2482045
+        },
+        "portable": {
+          "url": "https://github.com/marwan-younis1/HeroRecorder/releases/download/v3.0.10/HeroRecorder_Portable_v3.0.10.zip",
+          "sha256": "",
+          "size": 0
+        }
+      }
+    })";
+
+    UpdateManifest m;
+    assert(parse_update_manifest_json(realManifestJson, m));
+    assert(m.valid);
+    assert(m.schema == 1);
+    assert(m.version == L"3.0.10");
+    assert(m.channel == L"stable");
+    assert(m.minimumSupported == L"3.0.0");
+    assert(m.notesUrl == L"https://github.com/marwan-younis1/HeroRecorder/releases/tag/v3.0.10");
+    assert(m.installer.size == 2482045);
+    assert(m.installer.sha256 == L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    assert(m.portable.sha256.empty());
+    assert(m.portable.size == 0);
+
+    // Missing assets block must fail parse
+    const std::string missingAssetsJson = R"({"schema":1,"version":"3.0.10","channel":"stable"})";
+    UpdateManifest badManifest;
+    assert(!parse_update_manifest_json(missingAssetsJson, badManifest));
+    assert(!badManifest.valid);
+
+    // 3. Policy evaluation: available, required, no update, skip suppression
+    {
+        auto rAvail = evaluate_update_manifest(m, L"3.0.9", L"", false);
+        assert(rAvail.status == UpdateCheckStatus::UpdateAvailable);
+        assert(rAvail.shouldAnnounce);
+        assert(rAvail.announcement == L"Update available, version 3.0.10. Press Ctrl+Shift+U to review.");
+
+        auto rSkipped = evaluate_update_manifest(m, L"3.0.9", L"3.0.10", false);
+        assert(rSkipped.status == UpdateCheckStatus::NoUpdate);
+        assert(!rSkipped.shouldAnnounce);
+        assert(rSkipped.announcement.empty());
+
+        auto rManualSkipped = evaluate_update_manifest(m, L"3.0.9", L"3.0.10", true);
+        assert(rManualSkipped.status == UpdateCheckStatus::UpdateAvailable);
+
+        auto rSame = evaluate_update_manifest(m, L"3.0.10", L"", false);
+        assert(rSame.status == UpdateCheckStatus::NoUpdate);
+        assert(!rSame.shouldAnnounce);
+
+        auto rRequired = evaluate_update_manifest(m, L"2.9.0", L"3.0.10", false);
+        assert(rRequired.status == UpdateCheckStatus::UpdateRequired);
+        assert(rRequired.shouldAnnounce);
+    }
+
+    // 4. Skip persistence & default URL fallback in INI
+    {
+        fs::path tmpIni = fs::temp_directory_path() / L"herorecorder_updater_ini_test.ini";
+        std::error_code ec;
+        fs::remove(tmpIni, ec);
+
+        AppSettings s;
+        s.updateSkippedVersion = L"3.0.10";
+        s.updateManifestUrl = L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json";
+        assert(s.save(tmpIni.wstring()));
+
+        AppSettings loaded;
+        assert(loaded.load(tmpIni.wstring()));
+        assert(loaded.updateSkippedVersion == L"3.0.10");
+        assert(loaded.updateManifestUrl == kDefaultUpdateManifestUrl);
+
+        // Empty update_manifest_url in INI falls back gracefully to default
+        WritePrivateProfileStringW(L"Settings", L"update_manifest_url", L"", tmpIni.wstring().c_str());
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, tmpIni.wstring().c_str());
+        AppSettings loadedEmpty;
+        assert(loadedEmpty.load(tmpIni.wstring()));
+        assert(loadedEmpty.updateManifestUrl == kDefaultUpdateManifestUrl);
+
+        fs::remove(tmpIni, ec);
+    }
+
+    // 5. SHA-256 match, mismatch, and empty expected digest
+    {
+        fs::path tmpBin = fs::temp_directory_path() / L"herorecorder_sha256_test.bin";
+        {
+            std::ofstream f(tmpBin, std::ios::binary | std::ios::trunc);
+            f << "HeroRecorder-update-test-payload";
+        }
+        std::wstring actualHex;
+        assert(compute_file_sha256(tmpBin.wstring(), actualHex));
+        assert(actualHex.size() == 64);
+
+        assert(verify_file_sha256(tmpBin.wstring(), actualHex) == DigestCheckResult::Match);
+        std::wstring upperHex = actualHex;
+        for (auto& ch : upperHex) ch = static_cast<wchar_t>(towupper(ch));
+        assert(verify_file_sha256(tmpBin.wstring(), upperHex) == DigestCheckResult::Match);
+
+        std::wstring wrongHex = actualHex;
+        wrongHex[0] = (wrongHex[0] == L'0') ? L'1' : L'0';
+        assert(verify_file_sha256(tmpBin.wstring(), wrongHex) == DigestCheckResult::Mismatch);
+        assert(verify_file_sha256(tmpBin.wstring(), L"") == DigestCheckResult::NoExpectedDigest);
+
+        std::error_code ec;
+        fs::remove(tmpBin, ec);
+    }
+
+    // 6. Every failure mode produces SilentFailure and NO announcement
+    {
+        auto fInvalid = evaluate_update_manifest(badManifest, L"3.0.0", L"", false);
+        assert(fInvalid.status == UpdateCheckStatus::SilentFailure);
+        assert(!fInvalid.shouldAnnounce && fInvalid.announcement.empty());
+
+        auto fBadCur = evaluate_update_manifest(m, L"not-a-version", L"", false);
+        assert(fBadCur.status == UpdateCheckStatus::SilentFailure);
+        assert(!fBadCur.shouldAnnounce && fBadCur.announcement.empty());
+
+        auto fHttp = check_for_updates(L"http://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json",
+                                       L"3.0.0", L"", false);
+        assert(fHttp.status == UpdateCheckStatus::SilentFailure);
+        assert(!fHttp.shouldAnnounce && fHttp.announcement.empty());
+
+        auto fBadUrl = check_for_updates(L"not a url", L"3.0.0", L"", false);
+        assert(fBadUrl.status == UpdateCheckStatus::SilentFailure);
+        assert(!fBadUrl.shouldAnnounce && fBadUrl.announcement.empty());
+    }
+
+    std::cout << "PASSED\n";
+}
+
 int main() {
     std::cout << std::unitbuf;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1868,6 +2031,7 @@ int main() {
     test_ini_settings_and_json_migration();
     test_per_app_summing_helper();
     test_per_app_delay_line();
+    test_updater_engine_and_persistence();
     test_post_process_skip_silence_and_normalize();
     test_recording_pipeline_sync();
 

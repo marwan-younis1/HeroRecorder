@@ -53,6 +53,10 @@ struct AppSettings {
     int perAppMicDelayMs{16};
     int libraryVolume{70};
 
+    // Updater settings (INI keys: update_manifest_url, update_skipped_version)
+    std::wstring updateManifestUrl{L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json"};
+    std::wstring updateSkippedVersion{L""};
+
     // Legacy fields retained for backwards tolerance / ABI compatibility
     bool skipSilence{false};
     bool normalizeAudio{false};

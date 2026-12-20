@@ -577,6 +577,13 @@ bool AppSettings::load(const std::wstring& filePath) {
     libraryPlaybackRate = read_ini_string(kIniSection, L"playback_rate", libraryPlaybackRate, actualPath);
     lastMicDevice       = read_ini_string(kIniSection, L"last_mic", lastMicDevice, actualPath);
     lastSysDevice       = read_ini_string(kIniSection, L"last_sys", lastSysDevice, actualPath);
+    {
+        static const std::wstring kDefaultUpdateUrl =
+            L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json";
+        std::wstring loadedUrl = read_ini_string(kIniSection, L"update_manifest_url", updateManifestUrl, actualPath);
+        updateManifestUrl = loadedUrl.empty() ? kDefaultUpdateUrl : loadedUrl;
+        updateSkippedVersion = read_ini_string(kIniSection, L"update_skipped_version", updateSkippedVersion, actualPath);
+    }
 
     // Integer fields via GetPrivateProfileIntW
     int sr = static_cast<int>(GetPrivateProfileIntW(kIniSection, L"sample_rate", static_cast<INT>(sampleRate), actualPath.c_str()));
@@ -686,6 +693,13 @@ bool AppSettings::save(const std::wstring& filePath) const {
     ok = ok && write_ini_string(kIniSection, L"last_sys", lastSysDevice, tmpPath);
     ok = ok && write_ini_int(kIniSection, L"library_volume", libraryVolume, tmpPath);
     ok = ok && write_ini_int(kIniSection, L"per_app_mic_delay_ms", std::clamp(perAppMicDelayMs, 0, 500), tmpPath);
+    {
+        static const std::wstring kDefaultUpdateUrl =
+            L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json";
+        const std::wstring& urlToWrite = updateManifestUrl.empty() ? kDefaultUpdateUrl : updateManifestUrl;
+        ok = ok && write_ini_string(kIniSection, L"update_manifest_url", urlToWrite, tmpPath);
+        ok = ok && write_ini_string(kIniSection, L"update_skipped_version", updateSkippedVersion, tmpPath);
+    }
 
     // Per-app capture list: appcount + app1..app6 in list order
     const size_t appCount = std::min(captureApps.size(), kMaxPerAppClients);
