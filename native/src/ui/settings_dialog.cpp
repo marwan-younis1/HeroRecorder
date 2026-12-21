@@ -253,8 +253,13 @@ std::vector<CaptureAppRow> enumerate_audio_session_apps_impl() {
     using Microsoft::WRL::ComPtr;
     std::vector<CaptureAppRow> rows;
 
-    // Map PID -> visible top-level window title
-    std::unordered_map<DWORD, std::wstring> pidTitles;
+    // Map PID -> visible top-level window title, plus exeName -> title fallback
+    // for multi-process apps (Chrome/Brave/Edge/Electron) whose audio session PID
+    // belongs to a child utility process rather than the browser window process.
+    struct TitleMaps {
+        std::unordered_map<DWORD, std::wstring> byPid;
+        std::unordered_map<std::wstring, std::wstring> byExeLower;
+    } titleMaps;
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         if (!IsWindowVisible(hwnd)) return TRUE;
         if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
@@ -263,17 +268,31 @@ std::vector<CaptureAppRow> enumerate_audio_session_apps_impl() {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == 0) return TRUE;
-        auto* mapPtr = reinterpret_cast<std::unordered_map<DWORD, std::wstring>*>(lp);
-        if (mapPtr->find(pid) == mapPtr->end()) {
-            std::wstring title(static_cast<size_t>(len) + 1, L'\0');
-            int copied = GetWindowTextW(hwnd, title.data(), len + 1);
-            if (copied > 0) {
-                title.resize(static_cast<size_t>(copied));
-                (*mapPtr)[pid] = std::move(title);
+        auto* maps = reinterpret_cast<TitleMaps*>(lp);
+        std::wstring title(static_cast<size_t>(len) + 1, L'\0');
+        int copied = GetWindowTextW(hwnd, title.data(), len + 1);
+        if (copied <= 0) return TRUE;
+        title.resize(static_cast<size_t>(copied));
+        if (maps->byPid.find(pid) == maps->byPid.end()) {
+            maps->byPid[pid] = title;
+        }
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            wchar_t pathBuf[MAX_PATH * 4]{};
+            DWORD bufLen = static_cast<DWORD>(std::size(pathBuf));
+            if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &bufLen) && bufLen > 0) {
+                std::wstring full(pathBuf, bufLen);
+                size_t slash = full.find_last_of(L"\\/");
+                std::wstring exeLower = normalize_match_token(
+                    (slash != std::wstring::npos) ? full.substr(slash + 1) : full);
+                if (!exeLower.empty() && maps->byExeLower.find(exeLower) == maps->byExeLower.end()) {
+                    maps->byExeLower[exeLower] = std::move(title);
+                }
             }
+            CloseHandle(hProc);
         }
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&pidTitles));
+    }, reinterpret_cast<LPARAM>(&titleMaps));
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -335,12 +354,22 @@ std::vector<CaptureAppRow> enumerate_audio_session_apps_impl() {
                 CloseHandle(hProc);
             }
 
-            auto titleIt = pidTitles.find(pid);
-            if (titleIt != pidTitles.end() && !titleIt->second.empty()) {
+            std::wstring winTitle;
+            auto titleIt = titleMaps.byPid.find(pid);
+            if (titleIt != titleMaps.byPid.end() && !titleIt->second.empty()) {
+                winTitle = titleIt->second;
+            } else if (!row.exeName.empty()) {
+                auto exeIt = titleMaps.byExeLower.find(normalize_match_token(row.exeName));
+                if (exeIt != titleMaps.byExeLower.end() && !exeIt->second.empty()) {
+                    winTitle = exeIt->second;
+                }
+            }
+
+            if (!winTitle.empty()) {
                 if (!row.exeName.empty()) {
-                    row.label = titleIt->second + L" (" + row.exeName + L")";
+                    row.label = winTitle + L" (" + row.exeName + L")";
                 } else {
-                    row.label = titleIt->second;
+                    row.label = winTitle;
                 }
             } else if (!row.exeName.empty()) {
                 row.label = row.exeName;
@@ -1770,7 +1799,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
                                           (HMENU)IDC_BTN_REFRESH_APPS, nullptr, nullptr);
     AccessibilityManager::instance().set_accessible_name(ctx.hBtnRefreshApps, L"Refresh running apps list");
 
-    CreateWindowExW(0, L"STATIC", L"Running &apps:",
+    CreateWindowExW(0, L"STATIC", L"Selected &apps",
                     WS_CHILD | WS_VISIBLE,
                     s(20), s(66), s(140), s(20), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 
@@ -1834,7 +1863,7 @@ bool SettingsDialog::show(HWND parentHwnd, AppSettings& settings, int initialTab
     AccessibilityManager::instance().set_accessible_value(ctx.hSpinMicDelay, delayAccVal);
 
     ctx.hHintMicDelay = CreateWindowExW(0, L"STATIC",
-                                        L"0 to 500 ms. 0 turns it off.",
+                                        L"0 turns it off",
                                         WS_CHILD | WS_VISIBLE,
                                         s(20), s(344), s(612), s(20), ctx.hPageCaptureApps, nullptr, nullptr, nullptr);
 
