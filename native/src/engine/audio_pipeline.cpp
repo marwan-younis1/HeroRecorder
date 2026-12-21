@@ -656,10 +656,8 @@ void AudioPipeline::mixer_thread_proc() {
                     size_t framesSummed = sum_client_audio_buffers(
                         perAppBufPtrs.data(), perAppCount_, kChunkFrames, sysBlock.data(), perAppScratch);
                     totalSysFrames_.fetch_add(framesSummed, std::memory_order_relaxed);
-                    if (sysGain != 1.0f) {
-                        for (size_t i = 0; i < kChunkSamples; ++i) {
-                            sysBlock[i] *= sysGain;
-                        }
+                    for (size_t i = 0; i < kChunkSamples; ++i) {
+                        sysBlock[i] = AudioSoftLimiter::limit(sysBlock[i] * sysGain);
                     }
                     mainWavWriter_.write_frames(sysBlock.data(), static_cast<uint32_t>(kChunkFrames));
                     totalMixedFrames_.fetch_add(kChunkFrames, std::memory_order_relaxed);
@@ -669,10 +667,8 @@ void AudioPipeline::mixer_thread_proc() {
                     std::fill(sysBlock.begin(), sysBlock.end(), 0.0f);
 
                     size_t readSys = sysRingBuffer_.read(sysBlock.data(), kChunkSamples);
-                    if (readSys > 0 && sysGain != 1.0f) {
-                        for (size_t i = 0; i < readSys; ++i) {
-                            sysBlock[i] *= sysGain;
-                        }
+                    for (size_t i = 0; i < readSys; ++i) {
+                        sysBlock[i] = AudioSoftLimiter::limit(sysBlock[i] * sysGain);
                     }
 
                     mainWavWriter_.write_frames(sysBlock.data(), static_cast<uint32_t>(kChunkFrames));

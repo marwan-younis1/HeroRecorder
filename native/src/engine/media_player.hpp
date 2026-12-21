@@ -2,8 +2,13 @@
 
 #include <windows.h>
 #include <dshow.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <mmsystem.h>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <sstream>
 #include <iostream>
@@ -49,6 +54,7 @@ public:
             close();
             std::lock_guard<std::mutex> lock(other.mutex_);
             filePath_ = std::move(other.filePath_);
+            tempDecodedWavPath_ = std::move(other.tempDecodedWavPath_);
             isOpen_ = other.isOpen_;
             state_ = other.state_;
             useDShow_ = other.useDShow_;
@@ -78,31 +84,52 @@ public:
         filePath_ = filePath;
 
         // 1. DirectShow Graph initialization (Standard Windows COM Engine)
-        HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
-                                      IID_PPV_ARGS(&pGraph_));
-        if (SUCCEEDED(hr) && pGraph_) {
-            hr = pGraph_->RenderFile(filePath.c_str(), nullptr);
-            if (SUCCEEDED(hr)) {
-                pGraph_.As(&pControl_);
-                pGraph_.As(&pSeeking_);
-                pGraph_.As(&pAudio_);
-                pGraph_.As(&pEvent_);
+        auto try_open_dshow = [&](const std::wstring& pathToRender) -> bool {
+            release_com_interfaces_internal();
+            HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+                                          IID_PPV_ARGS(&pGraph_));
+            if (SUCCEEDED(hr) && pGraph_) {
+                hr = pGraph_->RenderFile(pathToRender.c_str(), nullptr);
+                if (SUCCEEDED(hr)) {
+                    pGraph_.As(&pControl_);
+                    pGraph_.As(&pSeeking_);
+                    pGraph_.As(&pAudio_);
+                    pGraph_.As(&pEvent_);
 
-                if (pControl_) {
-                    if (pSeeking_) {
-                        LONGLONG durUnits = 0;
-                        if (SUCCEEDED(pSeeking_->GetDuration(&durUnits)) && durUnits > 0) {
-                            durationMs_ = static_cast<int>(durUnits / 10000); // 100ns units to ms
+                    if (pControl_) {
+                        if (pSeeking_) {
+                            LONGLONG durUnits = 0;
+                            if (SUCCEEDED(pSeeking_->GetDuration(&durUnits)) && durUnits > 0) {
+                                durationMs_ = static_cast<int>(durUnits / 10000); // 100ns units to ms
+                            }
                         }
+                        isOpen_ = true;
+                        state_ = PlayerState::Stopped;
+                        useDShow_ = true;
+                        apply_volume_internal(volume_);
+                        apply_speed_internal(speed_);
+                        return true;
                     }
-                    isOpen_ = true;
-                    state_ = PlayerState::Stopped;
-                    useDShow_ = true;
-                    apply_volume_internal(volume_);
-                    apply_speed_internal(speed_);
-                    return true;
                 }
             }
+            release_com_interfaces_internal();
+            return false;
+        };
+
+        if (try_open_dshow(filePath)) {
+            return true;
+        }
+
+        // 1b. Media Foundation decode fallback for M4A/AAC (DirectShow lacks an MP4 demuxer on Windows 10/11)
+        std::wstring decodedWav;
+        if (decode_via_mf_to_temp_wav(filePath, decodedWav)) {
+            tempDecodedWavPath_ = decodedWav;
+            if (try_open_dshow(tempDecodedWavPath_)) {
+                return true;
+            }
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(tempDecodedWavPath_), ec);
+            tempDecodedWavPath_.clear();
         }
 
         // 2. Fallback Engine: Windows MCI for legacy systems
@@ -322,6 +349,104 @@ private:
             durationMs_ = 0;
             filePath_.clear();
         }
+        if (!tempDecodedWavPath_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(tempDecodedWavPath_), ec);
+            tempDecodedWavPath_.clear();
+        }
+    }
+
+    static bool decode_via_mf_to_temp_wav(const std::wstring& srcPath, std::wstring& outTempWav) {
+        outTempWav.clear();
+        if (FAILED(MFStartup(MF_VERSION))) return false;
+        bool ok = false;
+        {
+            ComPtr<IMFSourceReader> reader;
+            if (SUCCEEDED(MFCreateSourceReaderFromURL(srcPath.c_str(), nullptr, reader.GetAddressOf())) && reader) {
+                ComPtr<IMFMediaType> pcmType;
+                if (SUCCEEDED(MFCreateMediaType(pcmType.GetAddressOf())) && pcmType) {
+                    pcmType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    pcmType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                    pcmType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    if (SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcmType.Get()))) {
+                        ComPtr<IMFMediaType> actualType;
+                        if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, actualType.GetAddressOf())) && actualType) {
+                            uint32_t sr = 48000, ch = 2;
+                            actualType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+                            actualType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+                            if (sr > 0 && ch > 0 && ch <= 8) {
+                                std::error_code ec;
+                                auto tmpDir = std::filesystem::temp_directory_path(ec) / L"HeroRecorder";
+                                std::filesystem::create_directories(tmpDir, ec);
+                                static std::atomic<uint64_t> s_seq{0};
+                                auto tmpFile = tmpDir / (L"play_" + std::to_wstring(GetCurrentProcessId()) +
+                                                         L"_" + std::to_wstring(++s_seq) + L".wav");
+                                std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
+                                if (out) {
+                                    uint8_t hdr[44]{};
+                                    out.write(reinterpret_cast<const char*>(hdr), 44);
+                                    uint64_t dataBytes = 0;
+                                    bool writeOk = true;
+                                    for (;;) {
+                                        DWORD flags = 0;
+                                        ComPtr<IMFSample> sample;
+                                        HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, sample.GetAddressOf());
+                                        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+                                        if (!sample) continue;
+                                        ComPtr<IMFMediaBuffer> buf;
+                                        if (SUCCEEDED(sample->ConvertToContiguousBuffer(buf.GetAddressOf())) && buf) {
+                                            BYTE* ptr = nullptr;
+                                            DWORD len = 0;
+                                            if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
+                                                out.write(reinterpret_cast<const char*>(ptr), len);
+                                                if (!out.good()) writeOk = false;
+                                                dataBytes += len;
+                                                buf->Unlock();
+                                            }
+                                        }
+                                        if (!writeOk) break;
+                                    }
+                                    if (writeOk && dataBytes > 0 && dataBytes <= 0xFFFFFF00ULL) {
+                                        uint32_t dataSz32 = static_cast<uint32_t>(dataBytes);
+                                        uint32_t riffSz32 = dataSz32 + 36;
+                                        uint16_t audioFmt = 1;
+                                        uint16_t ch16 = static_cast<uint16_t>(ch);
+                                        uint16_t bps16 = 16;
+                                        uint16_t blockAlign = static_cast<uint16_t>(ch * 2);
+                                        uint32_t byteRate = sr * blockAlign;
+                                        uint32_t fmtSz = 16;
+                                        out.seekp(0, std::ios::beg);
+                                        out.write("RIFF", 4);
+                                        out.write(reinterpret_cast<const char*>(&riffSz32), 4);
+                                        out.write("WAVEfmt ", 8);
+                                        out.write(reinterpret_cast<const char*>(&fmtSz), 4);
+                                        out.write(reinterpret_cast<const char*>(&audioFmt), 2);
+                                        out.write(reinterpret_cast<const char*>(&ch16), 2);
+                                        out.write(reinterpret_cast<const char*>(&sr), 4);
+                                        out.write(reinterpret_cast<const char*>(&byteRate), 4);
+                                        out.write(reinterpret_cast<const char*>(&blockAlign), 2);
+                                        out.write(reinterpret_cast<const char*>(&bps16), 2);
+                                        out.write("data", 4);
+                                        out.write(reinterpret_cast<const char*>(&dataSz32), 4);
+                                        out.flush();
+                                        out.close();
+                                        if (!out.fail()) {
+                                            outTempWav = tmpFile.wstring();
+                                            ok = true;
+                                        }
+                                    } else {
+                                        out.close();
+                                        std::filesystem::remove(tmpFile, ec);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        MFShutdown();
+        return ok;
     }
 
     void release_com_interfaces_internal() {
@@ -405,6 +530,7 @@ private:
 
     mutable std::mutex mutex_;
     std::wstring filePath_;
+    std::wstring tempDecodedWavPath_;
     bool isOpen_{false};
     PlayerState state_{PlayerState::Stopped};
     bool useDShow_{false};
