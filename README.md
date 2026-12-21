@@ -14,6 +14,10 @@ the whole program is usable from the keyboard.
 - **Sample-accurate dual capture.** Microphone and system audio are captured
   together, event-driven through WASAPI, with the capture threads running at
   MMCSS "Pro Audio" priority.
+- **Per-application capture.** Choose what to record on the main window: the
+  microphone, the system output, or specific applications picked from a
+  checklist of what is running. A per-source delay, 10 ms by default, keeps the
+  microphone in step with the application audio, and can be set to zero.
 - **Clock sync and drift compensation.** A QPC-anchored timeline keeps the two
   streams aligned: hardware-referenced silence frames are synthesised in
   system-only mode, and adaptive resampling keeps mic and system together in
