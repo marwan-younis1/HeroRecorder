@@ -1,5 +1,34 @@
 # HeroRecorder changes
 
+## 3.0.1 - first public release
+
+The version published here. What it does, in the order a user meets it:
+
+- Records the microphone, the system output, or both at once, aligned by a QPC
+  timeline with drift compensation.
+- Records individual applications as well: a Capture box and a checklist of
+  running apps on the main window, with a per-source delay of 10 ms by default
+  so the microphone stays in step.
+- Writes PCM WAV as it records, then converts to MP3 or AAC through Windows
+  Media Foundation. Separate microphone and system tracks are optional.
+- Optional silence skipping and peak normalisation, gain, microphone boost and
+  a soft limiter.
+- Neural denoise on Xiph.Org's RNNoise, with a built-in noise gate as the
+  fallback.
+- A recordings library with seek, volume, playback rate, reveal in Explorer and
+  copy, and an update check that offers a newer version from inside the app.
+
+Changed since the 3.0.0 build: the capture choice moved onto the main window,
+per-app delay defaulted to 10 ms, the update dialog opens once per session when
+idle, M4A and AAC play back through a Media Foundation fallback, announcements
+are shorter, the interface got a DPI-scaling pass, and a code audit went over
+lifetimes, races, error handling and buffer bounds. 32 automated tests pass on
+this build.
+
+The entries below are the engineering log, newest first.
+
+# HeroRecorder changes
+
 ## 3.0.1
 
 - Updater: opens the Update dialog automatically once per session when a new version is found and the app is idle (never during startup, recording, preview, or countdown).
