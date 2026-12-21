@@ -1,5 +1,5 @@
 #define MyAppName "HeroRecorder"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "3.0.1"
 #define MyAppPublisher "Marwan Younis"
 #define MyAppExeName "HeroRecorder.exe"
 
@@ -18,7 +18,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputDir=dist
-OutputBaseFilename=HeroRecorder_Setup_v3.0.0
+OutputBaseFilename=HeroRecorder_Setup_v3.0.1
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

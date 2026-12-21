@@ -6,7 +6,7 @@
 
 namespace herorecorder {
 
-constexpr wchar_t kAppCurrentVersion[] = L"3.0.0";
+constexpr wchar_t kAppCurrentVersion[] = L"3.0.1";
 constexpr wchar_t kDefaultUpdateManifestUrl[] =
     L"https://raw.githubusercontent.com/marwan-younis1/HeroRecorder/main/version.json";
 

@@ -1,5 +1,14 @@
 # HeroRecorder changes
 
+## 3.0.1
+
+- Updater: opens the Update dialog automatically once per session when a new version is found and the app is idle (never during startup, recording, preview, or countdown).
+- Screen-reader speech: shortened announcements and visible dialog text to state what changed rather than narrating instructions or shortcuts.
+- Stability pass: fixed thread-lifetime, handle/COM cleanup, error-handling, and synchronisation bugs across capture, pipeline, settings, updater, and UI.
+- Sync and resampler rework: replaced the drift controller with a PI controller and click-free continuous resampler, added SPSC-safe pause/resume buffer draining, and set the per-app microphone delay default to 10 ms.
+- Visual redesign: updated the main window and Preferences dialog with a DPI-aware dark card layout, aligned control grids, a single status pill, a collapsible preview strip, per-tab dialog sizing, and a two-column keyboard shortcuts list.
+- Playback and limiting: fixed M4A (AAC) playback in the Recordings Library via Media Foundation decoding, and applied the soft limiter in System-Only mode.
+
 ## 3.0.0 - first public release
 
 The first version published here. What it does, in the order a user meets it:

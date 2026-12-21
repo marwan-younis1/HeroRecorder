@@ -2293,7 +2293,7 @@ LRESULT AppWindow::WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case IDC_MENU_ABOUT: {
             HWND hPrevFocus = GetFocus();
             MessageBoxW(hWnd_,
-                        L"HeroRecorder 3.0.0\n\nAccessible audio recorder for Windows.\nCopyright Marwan Younis.\nWorks with NVDA, JAWS, and Narrator.",
+                        L"HeroRecorder 3.0.1\n\nAccessible audio recorder for Windows.\nCopyright Marwan Younis.\nWorks with NVDA, JAWS, and Narrator.",
                         L"About HeroRecorder", MB_OK | MB_ICONINFORMATION);
             if (hPrevFocus && IsWindow(hPrevFocus) && IsWindowVisible(hPrevFocus) && IsWindowEnabled(hPrevFocus)) {
                 SetFocus(hPrevFocus);
@@ -3322,7 +3322,7 @@ std::wstring get_user_downloads_folder(const std::wstring& fallbackDir) {
 void AppWindow::show_shortcuts_help_dialog() {
     HWND hPrevFocus = GetFocus();
     ModalChoiceState state;
-    HWND hHelpDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"HeroRecorder 3.0.0 - Keyboard Shortcuts",
+    HWND hHelpDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"#32770", L"HeroRecorder 3.0.1 - Keyboard Shortcuts",
                                     WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
                                     CW_USEDEFAULT, CW_USEDEFAULT, 560, 440,
                                     hWnd_, nullptr, hInstance_, nullptr);
@@ -3331,7 +3331,7 @@ void AppWindow::show_shortcuts_help_dialog() {
     SetWindowSubclass(hHelpDlg, ModalChoiceSubclassProc, 1, reinterpret_cast<DWORD_PTR>(&state));
 
     const wchar_t* helpText =
-        L"HeroRecorder 3.0.0 - Keyboard Shortcuts\r\n\r\n"
+        L"HeroRecorder 3.0.1 - Keyboard Shortcuts\r\n\r\n"
         L"Global Hotkeys (work even when minimized):\r\n"
         L"  Ctrl + .          Start / Stop recording\r\n"
         L"  Ctrl + /          Pause / Resume recording\r\n"

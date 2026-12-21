@@ -3,7 +3,7 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 echo ===================================================
-echo   HeroRecorder v3.0.0 - Build, Test and Package
+echo   HeroRecorder v3.0.1 - Build, Test and Package
 echo ===================================================
 
 echo [1/5] Setting up MSVC C++20 Build Environment...
@@ -58,7 +58,7 @@ if defined ISCC_PATH (
 )
 
 echo [5/5] Creating Portable ZIP and SHA256SUMS.txt...
-set "PORTABLE_ZIP=dist\HeroRecorder_Portable_v3.0.0.zip"
+set "PORTABLE_ZIP=dist\HeroRecorder_Portable_v3.0.1.zip"
 if exist "%PORTABLE_ZIP%" del /F /Q "%PORTABLE_ZIP%"
 powershell -NoProfile -Command "Compress-Archive -Path 'build_v3\HeroRecorder.exe','LICENSE','THIRD_PARTY_NOTICES.txt','README.md','TESTERS_README.txt' -DestinationPath '%PORTABLE_ZIP%' -Force"
 if %ERRORLEVEL% NEQ 0 (
@@ -66,7 +66,7 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b %ERRORLEVEL%
 )
 
-powershell -NoProfile -Command "$lines = @(); if (Test-Path 'dist\HeroRecorder_Setup_v3.0.0.exe') { $h = (Get-FileHash 'dist\HeroRecorder_Setup_v3.0.0.exe' -Algorithm SHA256).Hash.ToLower(); $lines += \"$h  HeroRecorder_Setup_v3.0.0.exe\" }; if (Test-Path '%PORTABLE_ZIP%') { $h = (Get-FileHash '%PORTABLE_ZIP%' -Algorithm SHA256).Hash.ToLower(); $lines += \"$h  HeroRecorder_Portable_v3.0.0.zip\" }; Set-Content -Path 'dist\SHA256SUMS.txt' -Value $lines -Encoding ASCII"
+powershell -NoProfile -Command "$lines = @(); if (Test-Path 'dist\HeroRecorder_Setup_v3.0.1.exe') { $h = (Get-FileHash 'dist\HeroRecorder_Setup_v3.0.1.exe' -Algorithm SHA256).Hash.ToLower(); $lines += \"$h  HeroRecorder_Setup_v3.0.1.exe\" }; if (Test-Path '%PORTABLE_ZIP%') { $h = (Get-FileHash '%PORTABLE_ZIP%' -Algorithm SHA256).Hash.ToLower(); $lines += \"$h  HeroRecorder_Portable_v3.0.1.zip\" }; Set-Content -Path 'dist\SHA256SUMS.txt' -Value $lines -Encoding ASCII"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Failed to write dist\SHA256SUMS.txt!
     exit /b %ERRORLEVEL%

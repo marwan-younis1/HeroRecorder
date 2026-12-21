@@ -1,4 +1,4 @@
-HeroRecorder 3.0.0 - Testers Guide
+HeroRecorder 3.0.1 - Testers Guide
 
 About HeroRecorder
 HeroRecorder is an accessible audio recorder for Windows built for blind users who work with NVDA, JAWS, or Narrator.

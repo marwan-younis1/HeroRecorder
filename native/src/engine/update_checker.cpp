@@ -555,7 +555,7 @@ UpdateCheckResult check_for_updates(const std::wstring& manifestUrl,
         return failure;
     }
 
-    ScopedWinHttp hSession(WinHttpOpen(L"HeroRecorder/3.0.0",
+    ScopedWinHttp hSession(WinHttpOpen(L"HeroRecorder/3.0.1",
                                        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                        WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
@@ -635,7 +635,7 @@ UpdateDownloadResult download_update_asset(const UpdateAsset& asset,
     fs::path outPath = dirPath / extract_filename_from_url(asset.url);
     res.savedPath = outPath.wstring();
 
-    ScopedWinHttp hSession(WinHttpOpen(L"HeroRecorder/3.0.0",
+    ScopedWinHttp hSession(WinHttpOpen(L"HeroRecorder/3.0.1",
                                        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                        WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
